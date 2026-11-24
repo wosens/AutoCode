@@ -222,6 +222,15 @@ public:
         m_pSpinMax->setValue(32768);
         m_pSpinMax->setToolTip(QStringLiteral("单次请求最大输出 token（网关侧上限）"));
         pForm->addRow(QStringLiteral("最大输出(token)："), m_pSpinMax);
+        // 2026-11-13 模型级代理开关（用户需求：LLM 请求经代理发送；缺省不使用）。
+        //   代理本体在设置页常用页「代理设置」下拉定义（不启动/系统/自定义）——本勾选
+        //   只决定该模型的请求是否走那个代理；代理未配置/不可用时自动直连。
+        m_pChkProxy = new QCheckBox(QStringLiteral("使用代理发送请求（常用页「代理设置」定义）"), this);
+        m_pChkProxy->setToolTip(QStringLiteral(
+            "勾选后，调用该模型的 LLM 请求经设置页「代理设置」定义的代理发送\n"
+            "（不启动代理时勾选无效，自动直连）。适合：网关需科学上网/走公司代理\n"
+            "才能到达的场景；本地/内网直连模型请保持不勾。"));
+        pForm->addRow(QString(), m_pChkProxy);
         auto* pBtns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
         pBtns->button(QDialogButtonBox::Ok)->setText(QStringLiteral("确定"));
         pBtns->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
@@ -265,6 +274,7 @@ public:
             }
             m_pSpinCtx->setValue(static_cast<int>(qBound(qint64(1000), a_pEntry->iCtx, qint64(10000000))));
             m_pSpinMax->setValue(qBound(1024, a_pEntry->iMaxTok, 1000000));
+            m_pChkProxy->setChecked(a_pEntry->bUseProxy);   // 2026-11-13 条目级代理开关回填
         }
     }
 
@@ -284,6 +294,7 @@ public:
         }
         stE.iCtx    = m_pSpinCtx->value();
         stE.iMaxTok = m_pSpinMax->value();
+        stE.bUseProxy = m_pChkProxy->isChecked();   // 2026-11-13 条目级代理开关
         if (m_bHermes) {   // 双侧收口（与 CHermesRunner::ClampMaxTok 同口径）
             stE.iMaxTok = qMin(stE.iMaxTok, 131072);
         }
@@ -298,6 +309,7 @@ private:
     QComboBox* m_pEditApi   = nullptr;   // 2026.08.19 API 类型下拉（原 QLineEdit 自由输入）
     QSpinBox*  m_pSpinCtx   = nullptr;
     QSpinBox*  m_pSpinMax   = nullptr;
+    QCheckBox* m_pChkProxy  = nullptr;  // 2026-11-13 条目级代理开关（缺省不使用）
     bool       m_bCodex     = false;   // 2026.08.21 Codex 条目模式（wire_api 下拉/默认值）
     bool       m_bHermes    = false;   // 任务 3213cdbf Hermes 条目模式（maxTok 上限 131072）
 };
@@ -381,6 +393,10 @@ CSettingsDialog::CSettingsDialog(CProjectManager* a_pPm, QWidget* a_pParent,
     const double dDefPriceCr = (a_pPm != nullptr) ? a_pPm->LoadDshPriceCacheReadPerM() : 0.3;
     const double dDefPriceCw = (a_pPm != nullptr) ? a_pPm->LoadDshPriceCacheWritePerM() : 3.75;
     const double dDefPriceOut = (a_pPm != nullptr) ? a_pPm->LoadDshPriceOutPerM() : 15.0;
+    // 2026-11-13 代理设置回填（[Agent] ProxyMode/Host/Port；缺省不启动）。
+    const int iDefProxyMode = (a_pPm != nullptr) ? a_pPm->LoadProxyMode() : 0;
+    const QString sDefProxyHost = (a_pPm != nullptr) ? a_pPm->LoadProxyHost() : QString();
+    const int iDefProxyPort = (a_pPm != nullptr) ? a_pPm->LoadProxyPort() : 7890;
 
     m_pSpinMaxIter->setValue(iDefMaxIter);
     m_pSpinMaxResume->setValue(iDefMaxResume);
@@ -412,6 +428,18 @@ CSettingsDialog::CSettingsDialog(CProjectManager* a_pPm, QWidget* a_pParent,
     m_pSpinDshPriceCacheRead->setValue(dDefPriceCr);
     m_pSpinDshPriceCacheWrite->setValue(dDefPriceCw);
     m_pSpinDshPriceOut->setValue(dDefPriceOut);
+    // 2026-11-13 代理设置回填：下拉按档位 userData 选；地址/端口仅自定义档可缩。
+    {
+        const int iPxIdx = m_pComboProxy->findData(iDefProxyMode);
+        m_pComboProxy->setCurrentIndex(iPxIdx < 0 ? 0 : iPxIdx);
+        if (!sDefProxyHost.isEmpty()) {
+            m_pEditProxyHost->setText(sDefProxyHost);
+        }
+        if (iDefProxyPort > 0) {
+            m_pSpinProxyPort->setValue(iDefProxyPort);
+        }
+        UpdateProxyEdits();
+    }
     DetectDshInstalled(true);
     // 2026.08.19 PIAgent 参数回填（[Agent] Pi*）：构造序理由同上——先填根目录并完成
     //   安装检测、再选配置里的后端，否则 setCurrentIndex(3) 先触发 UpdatePiEnabled，
@@ -665,6 +693,38 @@ void CSettingsDialog::SetupUi() {
         "CodexHarness/Hermes 四后端共用——2026-10-08 起统一在常用页配置（老配置的"
         "各后端专用 node 键自动迁移）"));
     fnAddPair(pRowAgent, QStringLiteral("node 路径："), m_pEditNodePath, 1);
+    // 2026-11-13 代理设置（用户需求：全局后端后面加代理选项）：三档下拉 + 自定义地址/
+    //   端口（仅自定义档可用）；代理本体的生效与否由各模型条目的「使用代理」勾选决定
+    //   （模型未勾 = 不走代理，与全局档无关）。持久化 [Agent] ProxyMode/Host/Port。
+    m_pComboProxy = new QComboBox(pGroupAgent);
+    m_pComboProxy->addItem(QStringLiteral("不启动代理"), 0);
+    m_pComboProxy->addItem(QStringLiteral("使用系统代理"), 1);
+    m_pComboProxy->addItem(QStringLiteral("自定义代理"), 2);
+    m_pComboProxy->setToolTip(QStringLiteral(
+        "大模型请求代理（[Agent] ProxyMode/ProxyHost/ProxyPort）。\n"
+        "仅对勾选了「使用代理发送请求」的模型条目生效（大模型页编辑条目勾选）；\n"
+        "未勾选的模型恒直连，本设置对其它功能（页面/更新检查等）无影响。\n"
+        "· 不启动代理：勾了「使用代理」的模型也直连（缺省）\n"
+        "· 使用系统代理：读 Windows Internet Settings（PAC/无代理时自动直连）\n"
+        "· 自定义代理：手动指定地址与端口（http 代理）"));
+    auto* pRowProxy = new QHBoxLayout();
+    pLayAgentCol->addLayout(pRowProxy);
+    fnAddPair(pRowProxy, QStringLiteral("代理设置："), m_pComboProxy);
+    pRowProxy->addSpacing(8);
+    m_pEditProxyHost = new QLineEdit(pGroupAgent);
+    m_pEditProxyHost->setPlaceholderText(QStringLiteral("代理地址，如 127.0.0.1"));
+    m_pEditProxyHost->setFixedWidth(130);
+    m_pEditProxyHost->setToolTip(QStringLiteral("自定义代理地址（[Agent] ProxyHost；仅代理设置选「自定义代理」时生效）"));
+    fnAddPair(pRowProxy, QStringLiteral("地址："), m_pEditProxyHost);
+    m_pSpinProxyPort = new QSpinBox(pGroupAgent);
+    m_pSpinProxyPort->setRange(1, 65535);
+    m_pSpinProxyPort->setValue(7890);
+    m_pSpinProxyPort->setFixedWidth(80);
+    m_pSpinProxyPort->setToolTip(QStringLiteral("自定义代理端口（[Agent] ProxyPort；仅代理设置选「自定义代理」时生效）"));
+    fnAddPair(pRowProxy, QStringLiteral("端口："), m_pSpinProxyPort);
+    pRowProxy->addStretch(1);
+    connect(m_pComboProxy, qOverload<int>(&QComboBox::currentIndexChanged),
+            this, [this](int) { UpdateProxyEdits(); });
     m_pChkWebSearch = new QCheckBox(QStringLiteral("允许阶段联网检索（WebSearch/WebFetch）"), pGroupAgent);
     m_pChkWebSearch->setToolTip(QStringLiteral(
         "关闭后所有阶段的 --disallowedTools 追加 WebSearch、WebFetch（离线/内网环境用；[Agent] WebSearch）。\n"
@@ -879,7 +939,9 @@ void CSettingsDialog::SetupUi() {
     m_pSpinCompactPct->setSuffix(QStringLiteral(" %"));
     m_pSpinCompactPct->setToolTip(QStringLiteral(
         "上下文占用达到窗口的该比例时触发自动压缩；阈值 = 窗口 × 比例"
-        "（[Adhoc] AutoCompactPct）。\n仅 Claude Code 后端生效（DSH 内置压缩策略，该项禁用）"));
+        "（[Adhoc] AutoCompactPct）。\n全后端生效（2026-11-20 起）：Claude Code 经 CLI "
+        "--autocompact 原生压缩；DSH/PiAgent/Codex/Hermes 由 AutoCode 在轮次成功收尾时"
+        "自动走压缩两步（fork 摘要→重播种新会话），每条提问至多一次"));
     fnAddPair(pRowReview, QStringLiteral("自动压缩比例："), m_pSpinCompactPct);
     pRowReview->addSpacing(12);
     // 2026.09.23 助手轮次上限：单条提示词一次执行的最大迭代数（模型一轮工具调用）。
@@ -1180,7 +1242,7 @@ void CSettingsDialog::SetupUi() {
     // 2026.08.19 列表改多列 QTreeWidget（显示名/接入点/API/模型ID/上下文/最大输出/当前），
     //   选中条目的信息一目了然；字体 11 号与全局统一（#7）。
     m_pTreeDshModels = new QTreeWidget(pGroupModels);
-    m_pTreeDshModels->setColumnCount(7);
+    m_pTreeDshModels->setColumnCount(8);
     m_pTreeDshModels->setHeaderLabels(QStringList()
         << QStringLiteral("显示名")
         << QStringLiteral("接入点")
@@ -1188,6 +1250,7 @@ void CSettingsDialog::SetupUi() {
         << QStringLiteral("模型 ID")
         << QStringLiteral("上下文")
         << QStringLiteral("最大输出")
+        << QStringLiteral("代理")
         << QStringLiteral("当前"));
     m_pTreeDshModels->setRootIsDecorated(false);
     m_pTreeDshModels->setAlternatingRowColors(true);
@@ -1204,7 +1267,8 @@ void CSettingsDialog::SetupUi() {
     pHdrModels->resizeSection(3, 100);
     pHdrModels->resizeSection(4, 75);
     pHdrModels->resizeSection(5, 75);
-    pHdrModels->resizeSection(6, 42);
+    pHdrModels->resizeSection(6, 48);   // 2026-11-13 代理列（是/否）
+    pHdrModels->resizeSection(7, 42);
     QFont fntModels = m_pTreeDshModels->font();
     fntModels.setPointSize(11);
     m_pTreeDshModels->setFont(fntModels);
@@ -1662,17 +1726,19 @@ void CSettingsDialog::UpdateDshEnabled() {
     //   安装状态，可提前预配；单价/Provider 等运行参数仍随选中联动不变。按钮组由
     //   UpdateDshModelButtons 经树 isEnabled() 派生，树恒启用后随选中行联动。
     if (m_pTreeDshModels != nullptr)   { m_pTreeDshModels->setEnabled(true); }
-    // 2026.08.18 后端专属项反向联动：DSH/PIgent 后端下这四项对运行无效果——claude 命令/
+    // 2026.08.18 后端专属项反向联动：DSH/PIgent 后端下这三项对运行无效果——claude 命令/
     //   提问等待超时只进 CClaudeRunner（DSH/Pi 用 node 启动、无 ask_user MCP 工具），
-    //   联网检索开关与自动压缩比只折算进 claude 专属启动参数（两后端侧忽略并降级提示）。
+    //   联网检索开关只折算进 claude 专属启动参数（两后端侧忽略并降级提示）。
     //   选中即禁用防误导，切回 claude 自动恢复。（2026.09.27 后端中立的「上下文窗口
     //   上限」设置项已删，入口收敛到上下文进度条右键，此处不再涉及。）
+    //   2026-11-20 自动压缩比例移出本组：全后端生效（claude=CLI 原生；其余=AutoCode
+    //   轮末压缩两步），不再随后端禁用。
     const int iCurBackend = m_pComboBackend != nullptr ? m_pComboBackend->currentData().toInt() : 1;
     const bool bClaudeOnly = (iCurBackend == 1);
     if (m_pEditClaudeCmd != nullptr)  { m_pEditClaudeCmd->setEnabled(bClaudeOnly); }
     if (m_pSpinAskTimeout != nullptr) { m_pSpinAskTimeout->setEnabled(bClaudeOnly); }
     if (m_pChkWebSearch != nullptr)   { m_pChkWebSearch->setEnabled(bClaudeOnly); }
-    if (m_pSpinCompactPct != nullptr) { m_pSpinCompactPct->setEnabled(bClaudeOnly); }
+    if (m_pSpinCompactPct != nullptr) { m_pSpinCompactPct->setEnabled(true); }
     if (m_pComboBackend != nullptr && m_pComboBackend->count() > 1) {
         // 2026.08.18 修「DSH 项恒不可选」：QComboBox 的 UserRole-1 内部角色收的是
         //   Qt::ItemFlags 掩码——旧代码传 bool，true=1 只含 Selectable 缺 Enabled(0x20)，
@@ -1783,6 +1849,7 @@ void CSettingsDialog::RefreshDshModelList() {
             << stE.sModelId
             << QString::number(stE.iCtx)
             << QString::number(stE.iMaxTok)
+            << (stE.bUseProxy ? QStringLiteral("是") : QStringLiteral("否"))
             << (i == m_iDshActiveModel ? QStringLiteral("●") : QString()));
         // Key 是敏感信息不进列：tooltip 只报「已配置/未配置」。
         pItem->setToolTip(0, QStringLiteral("双击编辑；API Key：%1").arg(
@@ -1791,6 +1858,7 @@ void CSettingsDialog::RefreshDshModelList() {
         pItem->setTextAlignment(4, Qt::AlignRight | Qt::AlignVCenter);
         pItem->setTextAlignment(5, Qt::AlignRight | Qt::AlignVCenter);
         pItem->setTextAlignment(6, Qt::AlignCenter);
+        pItem->setTextAlignment(7, Qt::AlignCenter);
         // 2026-10-20 双击改开编辑对话框：不再开内联编辑位（编辑位已无意义，
         //   editTriggers 也已 NoEditTriggers，见构造函数）。
         m_pTreeDshModels->addTopLevelItem(pItem);
@@ -2237,6 +2305,27 @@ int CSettingsDialog::AskTimeoutSec() const {
 
 int CSettingsDialog::AgentBackend() const {
     return m_pComboBackend->currentData().toInt();
+}
+
+// 2026-11-13 代理设置控件态：仅「自定义代理」档可编辑地址/端口（其余档置灰、
+//   值保留不清——切回自定义档时原值还在）。findData 防御 -1。
+void CSettingsDialog::UpdateProxyEdits() {
+    const bool bCustom = (m_pComboProxy != nullptr
+                          && m_pComboProxy->currentData().toInt() == 2);
+    if (m_pEditProxyHost != nullptr) { m_pEditProxyHost->setEnabled(bCustom); }
+    if (m_pSpinProxyPort != nullptr) { m_pSpinProxyPort->setEnabled(bCustom); }
+}
+
+int CSettingsDialog::ProxyMode() const {
+    return m_pComboProxy != nullptr ? qBound(0, m_pComboProxy->currentData().toInt(), 2) : 0;
+}
+
+QString CSettingsDialog::ProxyHost() const {
+    return m_pEditProxyHost != nullptr ? m_pEditProxyHost->text().trimmed() : QString();
+}
+
+int CSettingsDialog::ProxyPort() const {
+    return m_pSpinProxyPort != nullptr ? m_pSpinProxyPort->value() : 0;
 }
 
 QString CSettingsDialog::DshNodePath() const {

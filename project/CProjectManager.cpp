@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QDirIterator>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QByteArray>
 #include <QCryptographicHash>
@@ -1497,6 +1498,8 @@ QList<SDshModelEntry> CProjectManager::LoadModelsFrom(const QString& a_sPath,
         if (stE.iMaxTok <= 0) {
             stE.iMaxTok = 32768;
         }
+        // 2026-11-13 条目级代理开关（旧档无 M<i>Px 键 → false，直连行为不变）。
+        stE.bUseProxy = (fnReadStr("Px").toInt() > 0);
         if (stE.sApi.isEmpty()) {
             stE.sApi = QStringLiteral("anthropic-messages");
         }
@@ -1549,6 +1552,8 @@ bool CProjectManager::SaveModelsTo(const QString& a_sPath, const wchar_t* a_pSec
         sBody += sP + QStringLiteral("Model=%1\r\n").arg(stE.sModelId.trimmed());
         sBody += sP + QStringLiteral("Ctx=%1\r\n").arg(stE.iCtx);
         sBody += sP + QStringLiteral("Max=%1\r\n").arg(stE.iMaxTok);
+        // 2026-11-13 条目级代理开关（0/1；缺写 0 与旧档兼容）。
+        sBody += sP + QStringLiteral("Px=%1\r\n").arg(stE.bUseProxy ? 1 : 0);
     }
     const int iActive = (a_iActive >= 0 && a_iActive < iNewCount) ? a_iActive : -1;
     sBody += QStringLiteral("Active=%1\r\n").arg(iActive);
@@ -2268,6 +2273,60 @@ int CProjectManager::LoadAgentBackend() {
     const int iBackend = GetPrivateProfileIntW(L"Agent", L"Backend", 1, wsPath.c_str());
     // 任务 3213cdbf 同 SaveAgentBackend 扩为 1..5（5=hermes；越界兜底回 1）。
     return (iBackend >= 1 && iBackend <= 5) ? iBackend : 1;
+}
+
+// 2026-11-13 LLM 代理配置（[Agent] ProxyMode/ProxyHost/ProxyPort）：模型条目勾选
+//   「使用代理」时经该代理发送大模型请求。Mode：0=不启动代理（缺省，勾了也
+//   无代理可用 → 直连）；1=使用系统代理（Windows Internet Settings）；2=自定义
+//   （Host+Port）。运行期由 CMainWindow 应用到 CAgentRunnerBase 静态槽，各 Runner
+//   在 StartStage 烘焙子进程 env（HTTP(S)_PROXY 等）/ CCodexProxy 上游槽。
+bool CProjectManager::SaveProxyConfig(int a_iMode, const QString& a_sHost, int a_iPort) {
+    const QString sPath = SettingsCfgPath();
+    if (sPath.isEmpty()) {
+        return false;
+    }
+    const std::wstring wsPath = sPath.toStdWString();
+    const int iMode = (a_iMode >= 0 && a_iMode <= 2) ? a_iMode : 0;
+    WritePrivateProfileStringW(L"Agent", L"ProxyMode",
+        QString::number(iMode).toStdWString().c_str(), wsPath.c_str());
+    WritePrivateProfileStringW(L"Agent", L"ProxyHost",
+        a_sHost.trimmed().toStdWString().c_str(), wsPath.c_str());
+    WritePrivateProfileStringW(L"Agent", L"ProxyPort",
+        QString::number((a_iPort >= 1 && a_iPort <= 65535) ? a_iPort : 0).toStdWString().c_str(),
+        wsPath.c_str());
+    return true;
+}
+
+int CProjectManager::LoadProxyMode() const {
+    const QString sPath = SettingsCfgPath();
+    if (sPath.isEmpty()) {
+        return 0;
+    }
+    const int iMode = GetPrivateProfileIntW(L"Agent", L"ProxyMode", 0,
+                                            sPath.toStdWString().c_str());
+    return (iMode >= 0 && iMode <= 2) ? iMode : 0;
+}
+
+QString CProjectManager::LoadProxyHost() const {
+    // LoadDshStrKey 是文件后段静态自由函数（前向不可见）；同口径内联读 [Agent] ProxyHost。
+    const QString sPath = SettingsCfgPath();
+    if (sPath.isEmpty()) {
+        return QString();
+    }
+    wchar_t szBuf[512] = { 0 };
+    const DWORD dw = GetPrivateProfileStringW(L"Agent", L"ProxyHost", L"", szBuf, 512,
+                                              sPath.toStdWString().c_str());
+    return QString::fromWCharArray(szBuf, static_cast<int>(dw)).trimmed();
+}
+
+int CProjectManager::LoadProxyPort() const {
+    const QString sPath = SettingsCfgPath();
+    if (sPath.isEmpty()) {
+        return 0;
+    }
+    const int iPort = GetPrivateProfileIntW(L"Agent", L"ProxyPort", 0,
+                                            sPath.toStdWString().c_str());
+    return (iPort >= 1 && iPort <= 65535) ? iPort : 0;
 }
 
 // 2026.08.18 DSH 三路径 + provider/model 的存取（[Agent] 段）。路径空=未配置
@@ -3435,6 +3494,44 @@ QString CProjectManager::LoadFindExcludeDirs() const {
     return QString::fromWCharArray(szBuf, static_cast<int>(dwCopied)).trimmed();
 }
 
+QStringList CProjectManager::SearchRootsFor(const QString& a_sProjectDir,
+                                            int a_iScope) {
+    // 2026-11-07（同日四改，自 CMainWindow::CollectSearchRoots 挪入）：
+    //   0=工程根 + explorer.json 的关联根（面板同源持久化；直接读文件，
+    //   避免依赖资源管理器面板的加载状态）；1=仅工程根；3=仅关联根
+    //   （「关联项目」范围；无关联根=空列表）；其余兜底仅工程根。
+    const QString sProj = QDir::cleanPath(a_sProjectDir);
+    if (sProj.isEmpty()) {
+        return QStringList();
+    }
+    QStringList aRoots{sProj};
+    if (a_iScope != 0 && a_iScope != 3) {
+        return aRoots;   // 1=仅工程；其余（含 2=日志范围不适用）兑底仅工程根
+    }
+    QFile fJson(QDir(sProj).filePath(QStringLiteral(".autodev/explorer.json")));
+    if (!fJson.open(QIODevice::ReadOnly)) {
+        return (a_iScope == 3) ? QStringList() : aRoots;
+    }
+    const QJsonDocument oDoc = QJsonDocument::fromJson(fJson.readAll());
+    fJson.close();
+    if (!oDoc.isObject()) {
+        return (a_iScope == 3) ? QStringList() : aRoots;
+    }
+    const QJsonArray aArr = oDoc.object().value(QStringLiteral("roots")).toArray();
+    for (const QJsonValue& v : aArr) {
+        const QString sRoot = QDir::cleanPath(v.toString().trimmed());
+        if (!sRoot.isEmpty()
+            && QString::compare(sRoot, sProj, Qt::CaseInsensitive) != 0
+            && QFileInfo(sRoot).isDir()) {
+            aRoots.append(sRoot);
+        }
+    }
+    if (a_iScope == 3) {
+        aRoots.removeFirst();   // 仅关联根：剥工程根
+    }
+    return aRoots;
+}
+
 bool CProjectManager::SaveFindUiState(const SFindUiState& a_stState) {
     // 落 [Find] 界面态（范围/三复选/查找历史 MRU≤20）。历史键 History0..N 按序
     //   写、先清 HistoryCount 防缩短后残留旧尾键（HistoryK > count 的键无消费者，
@@ -3474,7 +3571,7 @@ CProjectManager::SFindUiState CProjectManager::LoadFindUiState() const {
     }
     const std::wstring wsPath = sPath.toStdWString();
     st.m_iScope = qBound(0, static_cast<int>(GetPrivateProfileIntW(
-        L"Find", L"Scope", 0, wsPath.c_str())), 2);
+        L"Find", L"Scope", 0, wsPath.c_str())), 3);   // 2026-11-07 加「关联项目」=3
     st.m_bCase = GetPrivateProfileIntW(L"Find", L"CaseSensitive", 0,
                                        wsPath.c_str()) != 0;
     st.m_bWord = GetPrivateProfileIntW(L"Find", L"WholeWord", 0,

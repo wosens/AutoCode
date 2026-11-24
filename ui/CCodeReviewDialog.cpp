@@ -146,6 +146,50 @@ QList<SReviewFilter> DefaultFilterProfiles() {
         {QStringLiteral("Java"),         QStringLiteral("java")},
     };
 }
+
+// 2026-11-10 级别序（排序用）：high=0 < medium=1 < low=2 < 其它=3 —— 表头升序时
+//   严重问题排最前（字典序 high<low<medium 与直觉相悶）；未知/空级别垫底。
+int SevRank(const QString& a_sSev) {
+    if (a_sSev == QStringLiteral("high"))   return 0;
+    if (a_sSev == QStringLiteral("medium")) return 1;
+    if (a_sSev == QStringLiteral("low"))    return 2;
+    return 3;
+}
+
+// 2026-11-10 级别筛选：该级别是否被勾选（a_apChk 三项对应 高/中/低；
+//   空指针/未知级别不过滤——构造期/异常数据不隐藏）。
+bool SevWanted(const QCheckBox* const* a_apChk, const QString& a_sSev) {
+    if (a_sSev == QStringLiteral("high")) {
+        return a_apChk[0] == nullptr || a_apChk[0]->isChecked();
+    }
+    if (a_sSev == QStringLiteral("medium")) {
+        return a_apChk[1] == nullptr || a_apChk[1]->isChecked();
+    }
+    if (a_sSev == QStringLiteral("low")) {
+        return a_apChk[2] == nullptr || a_apChk[2]->isChecked();
+    }
+    return true;
+}
+
+// 2026-11-10 发现表可排序条目：表头点击排序的语义修正——
+//   级别列按严重度序（SevRank）、行号列按数值序（文本 "10"<"2" 的字典序错误）；
+//   其余列走基类默认文本比较。行号存 Qt::UserRole+1（AddFindings 双击定位同一份）。
+class CFindTreeItem : public QTreeWidgetItem {
+public:
+    using QTreeWidgetItem::QTreeWidgetItem;
+    bool operator<(const QTreeWidgetItem& a_Other) const override {
+        const QTreeWidget* pW = treeWidget();
+        const int iCol = (pW != nullptr) ? pW->sortColumn() : -1;
+        if (iCol == 1) {   // 级别：严重度序（升序=high 最前）
+            return SevRank(text(1)) < SevRank(a_Other.text(1));
+        }
+        if (iCol == 3) {   // 行号：数值序（UserRole+1 缺省 0，"-" 行垫前）
+            return data(0, Qt::UserRole + 1).toInt()
+                 < a_Other.data(0, Qt::UserRole + 1).toInt();
+        }
+        return QTreeWidgetItem::operator<(a_Other);
+    }
+};
 }   // namespace
 
 // ----------------------------------------------------------------------------
@@ -464,11 +508,37 @@ void CCodeReviewDialog::BuildUi() {
     auto* pLayReview = new QVBoxLayout(pPageReview);
     pLayReview->setContentsMargins(6, 6, 6, 6);
 
+    // 2026-11-10 级别筛选组（进度控件前面同一行）：高/中/低复选框缺省全勾，
+    //   点击即刷新发现表可见性（隐藏行保留勾选态，不计计数/不带走修复）。
+    //   未点表头前发现表保持自然序（发现顺序）；点表头后新增行也按序插入。
+    auto* pLaySev = new QHBoxLayout();
+    pLaySev->setContentsMargins(0, 0, 0, 0);
+    pLaySev->setSpacing(6);
+    auto* pLblSev = new QLabel(QStringLiteral("选择级别："), this);
+    { QFont fSev = pLblSev->font(); fSev.setPointSize(11); pLblSev->setFont(fSev); }
+    pLaySev->addWidget(pLblSev);
+    const QString asSevZh[3] = { QStringLiteral("高"), QStringLiteral("中"),
+                                 QStringLiteral("低") };
+    const QString asSevTip[3] = {
+        QStringLiteral("勾选=发现表中显示 high 级问题（取消则隐藏，不影响勾选状态）"),
+        QStringLiteral("勾选=发现表中显示 medium 级问题（取消则隐藏）"),
+        QStringLiteral("勾选=发现表中显示 low 级问题（取消则隐藏）"),
+    };
+    for (int i = 0; i < 3; ++i) {
+        m_apChkSev[i] = new QCheckBox(asSevZh[i], this);
+        { QFont fC = m_apChkSev[i]->font(); fC.setPointSize(11); m_apChkSev[i]->setFont(fC); }
+        m_apChkSev[i]->setChecked(true);
+        m_apChkSev[i]->setToolTip(asSevTip[i]);
+        pLaySev->addWidget(m_apChkSev[i]);
+        connect(m_apChkSev[i], &QCheckBox::toggled,
+                this, &CCodeReviewDialog::ApplySevFilter);
+    }
     m_pProgress = new QProgressBar(this);
     m_pProgress->setTextVisible(false);
     m_pProgress->setRange(0, 1);
     m_pProgress->setValue(0);
-    pLayReview->addWidget(m_pProgress);
+    pLaySev->addWidget(m_pProgress, 1);   // 进度条吃余量：筛选组在它前面
+    pLayReview->addLayout(pLaySev);
 
     // 2026-10-02 状态行首动态图标：审查中转圈（12 段弧 70ms/帧），空闲静态灰点。
     auto* pLayStatus = new QHBoxLayout();
@@ -509,6 +579,7 @@ void CCodeReviewDialog::BuildUi() {
     m_pTree->header()->resizeSection(4, 88);
     m_pTree->header()->resizeSection(5, 380);
     m_pTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_pTree->setSortingEnabled(true);   // 2026-11-10 表头点击排序（级别列=严重度序、行号列=数值序，见 CFindTreeItem）
     connect(m_pTree, &QTreeWidget::customContextMenuRequested,
             this, &CCodeReviewDialog::OnFindingsContextMenu);
     connect(m_pTree, &QTreeWidget::itemDoubleClicked,
@@ -903,6 +974,19 @@ void CCodeReviewDialog::OnFindingsContextMenu(const QPoint& a_pt) {
     UpdateCounts();
 }
 
+// 2026-11-10 级别筛选（高/中/低勾选→发现行可见性）：点击复选框即刷新；
+//   隐藏行保留勾选态（重新勾选级别即回来），但不计入标题计数、不带走「按建议修复」。
+void CCodeReviewDialog::ApplySevFilter() {
+    if (m_pTree == nullptr) {
+        return;
+    }
+    for (int i = 0; i < m_pTree->topLevelItemCount(); ++i) {
+        QTreeWidgetItem* pItem = m_pTree->topLevelItem(i);
+        pItem->setHidden(!SevWanted(m_apChkSev, pItem->text(1)));
+    }
+    UpdateCounts();   // 标题「勾选 N 条」/修复按钮可用性随可见集变化
+}
+
 // ----------------------------------------------------------------------------
 // —— 审查执行 ——
 void CCodeReviewDialog::OnStart() {
@@ -1061,7 +1145,7 @@ void CCodeReviewDialog::AddFindings(const QString& sRelPath, const QString& sFin
         const QString sSev  = oF.value(QStringLiteral("severity")).toString();
         const int iLine     = oF.value(QStringLiteral("line")).toInt();
         m_bPopulating = true;
-        auto* pItem = new QTreeWidgetItem(m_pTree);
+        auto* pItem = new CFindTreeItem(m_pTree);   // 2026-11-10 可排序条目（级别/行号列语义序）
         pItem->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled | Qt::ItemIsSelectable);
         pItem->setCheckState(0, Qt::Checked);   // 2026-10-08 缺省全勾
         pItem->setText(1, sSev);
@@ -1095,6 +1179,10 @@ void CCodeReviewDialog::AddFindings(const QString& sRelPath, const QString& sFin
                            ? sFile
                            : m_sRootDir + QLatin1Char('/') + sFile);
         pItem->setData(0, Qt::UserRole + 1, iLine);
+        // 2026-11-10 新增行立即贴合当前级别筛选（被取消的级别不上屏；勾选态保留）。
+        if (!SevWanted(m_apChkSev, sSev)) {
+            pItem->setHidden(true);
+        }
         m_bPopulating = false;
     }
     m_iFindings += aArr.size();
@@ -1105,8 +1193,12 @@ void CCodeReviewDialog::UpdateCounts() {
     int iTotalRows = 0;
     if (m_pTree != nullptr) {
         for (int i = 0; i < m_pTree->topLevelItemCount(); ++i) {
+            const QTreeWidgetItem* pItem = m_pTree->topLevelItem(i);
+            if (pItem->isHidden()) {
+                continue;   // 2026-11-10 级别筛选隐藏行不计（发现总数仍用 m_iFindings）
+            }
             ++iTotalRows;
-            if (m_pTree->topLevelItem(i)->checkState(0) == Qt::Checked) {
+            if (pItem->checkState(0) == Qt::Checked) {
                 ++iChecked;
             }
         }
@@ -1133,6 +1225,9 @@ void CCodeReviewDialog::OnFixToChat() {
         const QTreeWidgetItem* pItem = m_pTree->topLevelItem(i);
         if (pItem->checkState(0) != Qt::Checked) {
             continue;   // 2026-10-08 只带走勾选行
+        }
+        if (pItem->isHidden()) {
+            continue;   // 2026-11-10 级别筛选隐藏行不带走（勾选态保留，恢复显示即回来）
         }
         sList += QStringLiteral("- [%1] %2:%3（%4）%5\n")
                      .arg(pItem->text(1), pItem->text(2), pItem->text(3),

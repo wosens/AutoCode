@@ -43,6 +43,12 @@ public:
     void SetModel(CChatModel* a_pModel);       // 绑模型 + 接 modelReset 清池/失效缓存
     void SetAutoScroll(bool a_bOn);            // 批量装载关跟随；恢复后调用方再 ScrollToBottom
     void ScrollToBottom();
+    // 2026-11-10 贴底判定（用户需求「输入提示词后滚动条已在最下则保持最下」）：
+    //   供流呈现器 Append 前快照/外部判定。容差 kAtBottomTol=24px 与 Legacy
+    //   CMessageView::slotScrolled 同口径——逐像素模式下估高→实高校正的滚动条
+    //   漂移（几像素~十几像素）不应判定为「用户主动离底」，否则贴底粘滞被静默
+    //   摘除，下一条提示词追加就落在视口外（用户实害）。
+    bool AtBottom() const;
     bool JumpToItem(int a_iItemRow);           // 条目下标：滚到视口顶部 + 高亮 1200ms（提示词跳转）
     void ApplyFont(const QFont& a_oFont);      // 视图字体变更（11pt 回填）：转发 delegate + 缓存失效
     void CopySelection();                      // 所选条目纯文本按行号升序 → 剪贴板（Ctrl+C/右键共用；测试直调）
@@ -82,6 +88,8 @@ private:
     CChatDocPool* m_pPool = nullptr;          // 本视图持有（子对象，doc 以池为 parent）
     bool m_bAutoScroll = true;                // 贴底跟随总开关（false = 批量装载中）
     bool m_bAtBottom = true;                  // 滚动条贴底时新内容自动滚底
+public:
+    static constexpr int kAtBottomTol = 24;   // 贴底判定容差 px（AtBottom/各处判定共用）
     QPointer<QTextBrowser> m_pOverlay;        // 复制覆盖层（QPointer 防悬垂）
     int m_iOverlayRow = -1;
     QTimer* m_pBandTimer = nullptr;           // 滚动 16ms 节流器

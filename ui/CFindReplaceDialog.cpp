@@ -104,16 +104,20 @@ CFindReplaceDialog::CFindReplaceDialog(bool a_bReplaceMode,
     pRowChk->addWidget(m_pChkRegex);
     pRowChk->addStretch(1);
 
-    // —— 查找范围（缺省「全部」）——
+    // —— 查找范围（缺省「全部」；2026-11-07 同日四改追加「关联项目」=3——
+    //     追加在尾部不动 0/1/2，旧档持久化 Scope 值语义零漂移）——
     m_pCmbScope = new QComboBox(this);
     m_pCmbScope->addItem(QStringLiteral("全部（含关联项目）"));
     m_pCmbScope->addItem(QStringLiteral("本项目"));
     m_pCmbScope->addItem(QStringLiteral("任务和助手日志"));
+    m_pCmbScope->addItem(QStringLiteral("关联项目"));
     m_pCmbScope->setCurrentIndex(0);
     m_pCmbScope->setToolTip(QStringLiteral(
         "全部 = 工程根 + 关联项目根 + 任务/助手日志；本项目 = 仅工程根；\n"
         "任务和助手日志 = 仅 .autodev 的 assistant.json/chat.json/run.log/"
-        "verify_run.log（任务运行与对话、助手会话档）"));
+        "verify_run.log（任务运行与对话、助手会话档）；\n"
+        "关联项目 = 仅资源管理器「添加根节点」登记的关联项目根（不含工程根本身，"
+        "无关联项目时搜不到结果）"));
     auto* pRowScope = new QHBoxLayout();
     pRowScope->addWidget(new QLabel(QStringLiteral("查找范围："), this));
     pRowScope->addWidget(m_pCmbScope, 1);

@@ -107,6 +107,15 @@ void CStreamPresenter::Unbind() {
 // 追加 / 回填
 // ---------------------------------------------------------------------------
 void CStreamPresenter::Append(const SBlockData& a_stData) {
+    // 2026-11-10 贴底锚定（用户需求「输入提示词后，若滚动条已在最下则保持最下，
+    //   立刻看到刚输入的提示词」）：视图侧 rangeChanged+贴底启发式在估高→实高
+    //   校正竞态下偶发摘粘滞（判定容差过紧/校正时序落在两次 rangeChanged 之间），
+    //   下一块追加就落在视口外。追加前快照贴底态，追加后确定性归位：贴底→保持
+    //   贴底（任何块型一致，含用户提示词块）；已上翻→不抢滚动（语义不变）。
+    CMessageView* pView1 = m_pView;
+    CChatListView* pView2 = m_pView2;
+    const bool bWasBottom = (pView2 != nullptr) ? pView2->AtBottom()
+                            : (pView1 != nullptr && pView1->AtBottom());
     m_aBlocks.append(a_stData);
     if (m_fnDirty) {
         m_fnDirty();   // 数据变化 → 外层落盘路由（任务 chat.json / 助手 assistant.json）
@@ -126,9 +135,15 @@ void CStreamPresenter::Append(const SBlockData& a_stData) {
     if (m_pModel != nullptr) {
         if (m_bProjected) {
             m_pModel->AppendBlock(a_stData);
+            if (bWasBottom && pView2 != nullptr) {
+                pView2->ScrollToBottom();   // 贴底锚定（视觉可滚才实际滚动）
+            }
         } else if (m_aBlocks.size() == 1) {
             m_pModel->AppendBlock(a_stData);   // 首块安全投影（模型空+数据仅此 1 块）
             m_bProjected = true;               // 进入持续同步态（后续块增量投影）
+            if (bWasBottom && pView2 != nullptr) {
+                pView2->ScrollToBottom();
+            }
         }
         return;
     }
@@ -147,6 +162,11 @@ void CStreamPresenter::Append(const SBlockData& a_stData) {
             m_aWidgets.append(pW);
             m_pView->AddBlock(pW);   // 滚动跟随决策在视图内（m_bFollow 机制）
         }
+    }
+    // 贴底锚定（Legacy 同口径）：AddBlock 的 m_bFollow 若已被漂移摘除，这里恢复；
+    //   仍在底部时 ScrollToBottom 为 no-op（setValue 同值）。
+    if (bWasBottom && pView1 != nullptr) {
+        pView1->ScrollToBottom();
     }
 }
 

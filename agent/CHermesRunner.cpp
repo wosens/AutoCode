@@ -31,6 +31,7 @@ static QString s_sHermesBaseUrl;
 // 激活模型条目的 API 协议（anthropic-messages / openai-completions，2026.09.21）：
 //   空/未知 = OpenAI wire（历史行为）；anthropic* 时 config.yaml 补写 api_mode。
 static QString s_sHermesApi;
+static bool s_bHermesUseProxy = false;   // 2026-11-13 固定路由条目代理开关（覆盖走实例槽）
 // 2026-10-07 对话级模型覆盖的并发守卫记录：最近一次 Hermes 启动写入共享配置的
 //   模型身份 + 时刻（UI 线程串行维护；紧邻的不同身份启动延迟重入，见 StartStage）。
 static qint64 s_llHermesCfgMs = 0;
@@ -85,6 +86,9 @@ QString CHermesRunner::HermesBaseUrl() { return s_sHermesBaseUrl; }
 // 2026.09.21 协议回填：CMainWindow 启动/设置保存两路径传激活条目 sApi。
 void CHermesRunner::SetHermesApi(const QString& a_sApi) { s_sHermesApi = a_sApi.trimmed(); }
 QString CHermesRunner::HermesApi() { return s_sHermesApi; }
+
+// 2026-11-13 条目级代理开关（固定路由静态快照；实例覆盖优先用 pOv->bUseProxy）。
+void CHermesRunner::SetHermesModelUseProxy(bool a_b) { s_bHermesUseProxy = a_b; }
 
 // anthropic 协议端点判定（兼容 anthropic-messages / anthropic / anthropic_messages）。
 static bool HermesApiIsAnthropic(const QString& a_sApi) {
@@ -1017,6 +1021,17 @@ void CHermesRunner::StartStage(const QString& a_sWorkDir,
                (pOv != nullptr && !pOv->sApiKey.isEmpty()) ? pOv->sApiKey : s_sHermesApiKey);
     env.insert(QStringLiteral("HERMES_MODEL"),
                (pOv != nullptr && !pOv->sModelId.isEmpty()) ? pOv->sModelId : s_sHermesModel);
+    // 2026-11-13 模型级代理：勾了「使用代理」的条目 → HTTP(S)_PROXY 等注入
+    //   （python requests/httpx 认 env；代理未配置/不可用时 ResolveLlm 返回空 =
+    //   不注入即直连）。覆盖条目优先实例槽，固定路由走静态快照。
+    {
+        const QString sPxUrl = CAgentRunnerBase::ResolveLlmProxyUrl(
+            pOv != nullptr ? pOv->bUseProxy : s_bHermesUseProxy);
+        if (!sPxUrl.isEmpty()) {
+            CAgentRunnerBase::InjectLlmProxyEnv(env, sPxUrl);
+            emit sigInfo(QStringLiteral("[hermes] 模型经代理发送：%1").arg(sPxUrl));
+        }
+    }
     // 形态 B（exe 直起）：注入 HERMES_HOME（venv 内的 exe 可能定位不到部署根）
     //   并幂等注入部署根 config.yaml model 段；
     //   -z 一次性模式吃掉 prompt，输出纯文本回复（HandleLine 积累、收尾整段上抛

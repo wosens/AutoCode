@@ -418,6 +418,15 @@ add_custom_command(TARGET AutoCode POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/agent/dsh/pyshim/sitecustomize.py"
         "$<TARGET_FILE_DIR:AutoCode>/dsh/pyshim/sitecustomize.py"
+    # 2026-11-11 宿主保护扩展（GitLab 实害根治）：pi 守护扩展正本随部署走
+    #   （exe 同级 pi\autocode-guard.ts，CPiAgentRunner 以 --no-extensions + 显式
+    #   -e 只加载本扩展：tool_call hook 拦截「杀 AutoCode 宿主」命令经 confirm 弹窗
+    #   征得用户同意；缺文件时行为同旧版）。副本侧同步行见 01.更新程序.bat。
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:AutoCode>/pi"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/agent/pi/autocode-guard.ts"
+        "$<TARGET_FILE_DIR:AutoCode>/pi/autocode-guard.ts"
     COMMENT "Sync DSH cordis.autocode.yml + sdk.autocode.patch.yml + pyshim to output dir"
 )
 
@@ -1161,6 +1170,7 @@ add_test(NAME test_reviewsdk COMMAND test_reviewsdk)
 #      刻意不进 offscreen 清单；无窗口环境（无桌面会话）自动 QSKIP ----
 qt_add_executable(test_sandbox
     tests/test_sandbox.cpp
+    core/CCrashDump.cpp   # 2026-11-10 挂死/静默退出取证（同 AutoCode.exe）
 )
 # 2026-11-01 沙箱动态库化：直调符号（sbx::*/CSandboxManager）经 import lib 来自
 # GhostSandbox.dll（WINDOWS_EXPORT_ALL_SYMBOLS 全导出）。
@@ -1352,6 +1362,87 @@ target_include_directories(probe_hotnews PRIVATE
 )
 target_link_libraries(probe_hotnews PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Test ${ZSTD_LIB} frwdevice)
 set_target_properties(probe_hotnews PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/Execute
+)
+
+qt_add_executable(probe_mdlocate
+    tests/probe_mdlocate.cpp
+    ui/CFindResultsPage.h
+    ui/CFindResultsPage.cpp
+    core/CFileSearcher.h
+    core/CFileSearcher.cpp
+    ui/CExecutionPanel.h
+    ui/CExecutionPanel.cpp
+    ui/CAsstTabBar.h
+    ui/CAsstTabBar.cpp
+    ui/CAsstReportDialog.h
+    ui/CAsstReportDialog.cpp
+    ui/CAskUserDialog.h
+    ui/CAskUserDialog.cpp
+    ui/CMessageView.h
+    ui/CMessageView.cpp
+    ui/CMarkdownPreloader.h
+    ui/CMarkdownPreloader.cpp
+    ui/SBlockData.h
+    ui/CChatModel.h
+    ui/CChatModel.cpp
+    ui/CChatDocPool.h
+    ui/CChatDocPool.cpp
+    ui/CChatDelegate.h
+    ui/CChatDelegate.cpp
+    ui/CChatListView.h
+    ui/CChatListView.cpp
+    ui/CStageBar.h
+    ui/CStageBar.cpp
+    ui/CStreamPresenter.h
+    ui/CStreamPresenter.cpp
+    ui/CMessageBlock.h
+    ui/CMessageBlock.cpp
+    ui/CArtifactView.h
+    ui/CArtifactView.cpp
+    ui/CFilePreviewWidget.h
+    ui/CFilePreviewWidget.cpp
+    ui/CCodeSyntaxView.h
+    ui/CCodeSyntaxView.cpp
+    ui/CTipStyle.h
+    ui/CTipStyle.cpp
+    ui/CFindReplaceDialog.h
+    ui/CFindReplaceDialog.cpp
+    project/CProjectManager.h
+    project/CProjectManager.cpp
+    project/CGuideFingerprintScanner.h
+    project/CGuideFingerprintScanner.cpp
+    agent/CAgentRunnerFactory.h
+    agent/CAgentRunnerBase.h
+    agent/CAgentRunnerBase.cpp
+    agent/CDeepSeekRunner.h
+    agent/CDeepSeekRunner.cpp
+    agent/CPiAgentRunner.h
+    agent/CPiAgentRunner.cpp
+    agent/CCodexRunner.h
+    agent/CCodexRunner.cpp
+    agent/CCodexProxy.h
+    agent/CCodexProxy.cpp
+    agent/CHermesRunner.h
+    agent/CHermesRunner.cpp
+    agent/CClaudeRunner.h
+    agent/CClaudeRunner.cpp
+    core/StageDef.h
+    core/StageDef.cpp
+    core/CTaskInfo.h
+    core/CTaskInfo.cpp
+)
+target_include_directories(probe_mdlocate PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/agent
+    ${CMAKE_CURRENT_SOURCE_DIR}/ui
+    ${CMAKE_CURRENT_SOURCE_DIR}/project
+    ${ZSTD_INCLUDE_DIR}
+    ${CMAKE_BINARY_DIR}/gen
+)
+target_link_libraries(probe_mdlocate PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Test ${ZSTD_LIB} frwdevice)
+set_target_properties(probe_mdlocate PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/Execute
 )
 

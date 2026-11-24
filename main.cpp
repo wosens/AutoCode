@@ -14,6 +14,7 @@
 #include "core/CFatalWitness.h"   // 2026.10.28 qFatal 见证：fastfail 零痕迹死亡的唯一遗言（静默退出排查与加固方案）
 #include "sandbox/SandboxCli.h"      // 2026-11-01 沙箱动态库化：CLI 解析拆出（exe 子进程模式不加载沙箱 dll）
 #include <windows.h>   // v2.2.146 诊断模式 ExitProcess 直退（析构拆序段错误兑底）
+#include <aclapi.h>     // 2026-11-19 SetNamedSecurityInfoW：Low→Medium 提标签自修（守卫桥自愈）
 #include "ui/CSettingsDialog.h"
 #include "ui/CRecentProjectsDialog.h"   // 2026.10.09 启动界面（launcher 模式）
 #include "project/CProjectManager.h"
@@ -31,6 +32,12 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QElapsedTimer>
+#include <QDialog>       // 2026-11-19 Low 完整性守卫桥自愈（等待交接对话框）
+#include <QVBoxLayout>
+#include <QProgressBar>
+#include <QTimer>
+#include <QDateTime>
+#include <QFileInfo>
 #include <iostream>
 
 // 2026.09.09 v2.2.146 诊断模式（隐藏，不进帮助）：--diag-settings [工程目录 [任务id]]
@@ -144,7 +151,16 @@ static int RunAskMode(int argc, char* argv[]) {
         std::cout << "[提问服务不可用：非法超时秒数]\n";
         return 4;
     }
-    const QString sQuestion = aArgs.mid(3).join(QLatin1Char(' '));
+    // 2026-11-11 宿主保护确认（AutoCodeGuard 扩展通道）：`--ask <秒> --options 允许,拒绝 <问题>`
+    //   可选选项列表（逗号分隔）——非空时 CAskUserDialog 弹单选按钮，回答即选项文本
+    //   （机器可精确判定，不靠自由文本模糊匹配）；无 --options 维持自由输入不变。
+    int iQStart = 3;
+    QStringList aOptions;
+    if (aArgs.size() > 5 && aArgs.at(3) == QStringLiteral("--options")) {
+        aOptions = aArgs.at(4).split(QLatin1Char(','), Qt::SkipEmptyParts);
+        iQStart = 5;
+    }
+    const QString sQuestion = aArgs.mid(iQStart).join(QLatin1Char(' '));
     if (sQuestion.trimmed().isEmpty()) {
         std::cout << "[提问服务不可用：问题文本为空]\n";
         return 4;
@@ -163,7 +179,11 @@ static int RunAskMode(int argc, char* argv[]) {
     QJsonObject oAsk;
     oAsk.insert(QStringLiteral("type"), QStringLiteral("ask"));
     oAsk.insert(QStringLiteral("question"), sQuestion);
-    oAsk.insert(QStringLiteral("options"), QJsonArray{});
+    QJsonArray aOptArr;
+    for (const QString& sOpt : aOptions) {
+        aOptArr.append(sOpt.trimmed());
+    }
+    oAsk.insert(QStringLiteral("options"), aOptArr);
     sock.write(QJsonDocument(oAsk).toJson(QJsonDocument::Compact) + '\n');
     if (!sock.waitForBytesWritten(3000)) {
         std::cout << "[提问服务不可用：发送提问失败]\n";
@@ -299,6 +319,179 @@ static int RunSandboxMode(int argc, char* argv[]) {
     return bOk ? 0 : 1;
 }
 
+// ==================== 2026-11-19 Low 完整性自愈 v2（守卫桥） ====================
+// 实测结论（build/ilprobe 对照实验，2026-11-19）：
+//   ① 子进程 IL = min(父进程 IL, exe 标签)——Low 进程重启自己永远仍 Low，
+//      旧版（2026-11-03）QProcess 自动重启自愈因此完全无效（用户实报「自动
+//      重启后未恢复」）；runas /trustlevel:0x20000 从 Low 拉起的子进程同样仍 Low。
+//   ② Low 进程可把自己 exe 的标签 Low→Medium（目标当前标签 ≤ 进程 IL 允许
+//      打开改写；提标签只需 WRITE_OWNER，部署机用户直授 (I)(F) 成立）——
+//      自修复无需等守卫 5 分钟拍点。
+//   ③ Low 进程可 schtasks /run 触发计划任务 AutoCodeExeLabelGuard（Medium
+//      上下文）——守卫是唯一可用的 Medium 跳板。
+// 自愈链：自修标签 → 写 .autodev\relaunch_request.txt → schtasks 立即触发
+//   守卫 → 守卫 Job7 以 Medium 拉起新实例（--il-relaunch=<id>）→ 新实例落笔
+//   done → 旧实例退出。守卫缺失/超时 → 告警（标签已自修，直接重启即可）。
+
+// 守卫桥根：exe 目录上一级的 .autodev（Execute* 部署布局）；无则本机无守卫。
+static QString IlGuardAutodevDir()
+{
+    const QString sRoot = QDir(
+        QCoreApplication::applicationDirPath() + QStringLiteral("/..")).absolutePath();
+    const QString sAutodev = sRoot + QStringLiteral("/.autodev");
+    return QFileInfo(sAutodev).isDir() ? sAutodev : QString();
+}
+
+// Low→Medium 提标签（实测 Low 进程可改自己 exe 的标签）。失败静默——守卫
+//   Job1 同拍兜底，且自愈拉起发生在守卫 Job1 之后，标签必然已是 Medium。
+static void IlFixExeLabelToMedium(const QString& a_sExe)
+{
+    PSID pSid = nullptr;
+    SID_IDENTIFIER_AUTHORITY stAuth = SECURITY_MANDATORY_LABEL_AUTHORITY;
+    if (!AllocateAndInitializeSid(&stAuth, 1, SECURITY_MANDATORY_MEDIUM_RID,
+                                  0, 0, 0, 0, 0, 0, 0, &pSid)) {
+        return;
+    }
+    SetNamedSecurityInfoW((LPWSTR)a_sExe.utf16(), SE_FILE_OBJECT,
+                          LABEL_SECURITY_INFORMATION,
+                          nullptr, nullptr, nullptr, (PACL)pSid);   // 标签 SID 走 Sacl 位
+    FreeSid(pSid);
+}
+
+// 交接落笔：--il-relaunch=<id> 实例启动即写 done 标记，等待中的旧实例见即
+//   退出。Medium 新实例随后按正常流程走启动页。
+static void IlWriteHandoffDone(const QString& a_sId)
+{
+    const QString sAutodev = IlGuardAutodevDir();
+    if (sAutodev.isEmpty() || a_sId.isEmpty()) {
+        return;
+    }
+    QFile fDone(sAutodev + QStringLiteral("/relaunch_done_") + a_sId
+                + QStringLiteral(".txt"));
+    if (fDone.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        fDone.write(QByteArray::number(QCoreApplication::applicationPid()));
+        fDone.close();
+    }
+}
+
+// 守卫桥重启 + 等待交接。返回 true = 新 Medium 实例已接手（调用方 return 0）。
+static bool IlGuardRelaunchAndWait(QStringList a_aArgs)
+{
+    const QString sAutodev = IlGuardAutodevDir();
+    if (sAutodev.isEmpty()) {
+        return false;   // 非守卫部署机（用户机不存在 Low 部署场景）
+    }
+    const QString sExe = QCoreApplication::applicationFilePath();
+    const QString sId = QString::number(QDateTime::currentMSecsSinceEpoch())
+                        + QLatin1Char('_')
+                        + QString::number(QCoreApplication::applicationPid());
+    // 请求行：id / exe / arg1 / ...（TAB 分隔；守卫整文件处理一次后删除，回滚按 id 摘行）。
+    // 摘除历史 --il-relaunch 标记，防守卫多次接力时 id 混叠。
+    for (int i = a_aArgs.size() - 1; i >= 0; --i) {
+        if (a_aArgs.at(i).startsWith(QStringLiteral("--il-relaunch"))) {
+            a_aArgs.removeAt(i);
+        }
+    }
+    QStringList aFields = a_aArgs;
+    aFields.prepend(sExe);
+    aFields.prepend(sId);
+    aFields.append(QStringLiteral("--il-relaunch=") + sId);
+    const QString sReqPath = sAutodev + QStringLiteral("/relaunch_request.txt");
+    {
+        QFile fReq(sReqPath);
+        if (!fReq.open(QIODevice::Append | QIODevice::Text)) {
+            return false;   // .autodev 不可写：按无守卫处理
+        }
+        fReq.write((aFields.join(QLatin1Char('\t'))
+                    + QStringLiteral("\n")).toUtf8());
+        fReq.close();
+    }
+    // 回滚：超时/失败摘掉自己的请求行，防守卫后续拍点意外拉起多余实例
+    auto fnRollback = [&sReqPath, &sId]() {
+        QFile fReq(sReqPath);
+        if (!fReq.open(QIODevice::ReadOnly)) {
+            return;
+        }
+        const QByteArray aAll = fReq.readAll();
+        fReq.close();
+        QByteArray aKeep;
+        for (const QByteArray& aLn : aAll.split('\n')) {
+            const QByteArray aTrim = aLn.trimmed();
+            if (aTrim.isEmpty()) {
+                continue;
+            }
+            const int iTab = aTrim.indexOf('\t');
+            if (iTab > 0 && aTrim.left(iTab) == sId.toUtf8()) {
+                continue;
+            }
+            aKeep += aLn + '\n';
+        }
+        if (fReq.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            fReq.write(aKeep);
+            fReq.close();
+        }
+    };
+    // 触发守卫（实测 Low 进程可成功触发）。失败最常见原因是任务恰在拍点
+    //   运行中（5 分钟一次、单次十余秒）——等待窗里每 10 秒重试，拍点
+    //   一结束即成功；done 到手即退出。
+    QProcess stTrig;
+    stTrig.setCreateProcessArgumentsModifier(
+        [](QProcess::CreateProcessArguments* a_pArgs) {
+            a_pArgs->flags |= CREATE_NO_WINDOW;   // 不闪黑窗
+        });
+    auto fnTrigger = [&stTrig]() {
+        if (stTrig.state() != QProcess::NotRunning) {
+            return;
+        }
+        stTrig.start(QStringLiteral("schtasks"),
+                     { QStringLiteral("/run"), QStringLiteral("/tn"),
+                       QStringLiteral("AutoCodeExeLabelGuard") });
+        stTrig.waitForFinished(15000);
+    };
+    fnTrigger();
+    QElapsedTimer tmSinceTrig;
+    tmSinceTrig.start();
+    // 等待新实例落笔 done（重启桥已前置到守卫最顶部，实测全程 ~5-9 秒；
+    //   90 秒兜底，可点右上角 X 放弃）
+    QDialog stWait;
+    stWait.setWindowTitle(QStringLiteral("AutoCode 正在恢复程序完整性"));
+    stWait.setFixedSize(520, 150);
+    QVBoxLayout stLay(&stWait);
+    QLabel stLbl(QStringLiteral("本次以 Low 完整性启动（exe 标签竞态，或启动它的"
+                                "程序自身处于 Low 完整性）。\n已自动修复 exe "
+                                "标签，正在通过标签守卫以正常权限重启"
+                                "（约 5~20 秒，可点右上角 X 放弃）…"), &stWait);
+    stLbl.setAlignment(Qt::AlignCenter);
+    stLbl.setWordWrap(true);
+    QProgressBar stBar(&stWait);
+    stBar.setRange(0, 0);   // 忙碌指示
+    stLay.addWidget(&stLbl);
+    stLay.addWidget(&stBar);
+    const QString sDonePath = sAutodev + QStringLiteral("/relaunch_done_")
+                              + sId + QStringLiteral(".txt");
+    bool bDone = false;
+    QElapsedTimer tmTotal;
+    tmTotal.start();
+    QTimer stTimer(&stWait);
+    QObject::connect(&stTimer, &QTimer::timeout, &stWait, [&]() {
+        if (QFile::exists(sDonePath)) {
+            bDone = true;
+            stWait.accept();
+        } else if (tmTotal.elapsed() > 90000) {
+            stWait.reject();
+        } else if (tmSinceTrig.elapsed() > 10000) {
+            fnTrigger();          // 拍点碰撞重试
+            tmSinceTrig.restart();
+        }
+    });
+    stTimer.start(500);
+    stWait.exec();
+    if (!bDone) {
+        fnRollback();
+    }
+    return bDone;
+}
+
 int main(int argc, char* argv[]) {
     // 2026.10.11 进程外 dump 助手模式：最先分流（早于 QApplication/过滤器安装——
     //   助手自身不装崩溃过滤器，意外崩溃直接系统默认处理，防助手拉助手递归）。
@@ -388,14 +581,13 @@ int main(int argc, char* argv[]) {
         "QMenuBar::item { background-color: transparent; padding: 5px 10px; border-radius: 3px; }"
         "QMenuBar::item:selected { background-color: #dbeafe; color: #1e40af; }"));
 
-    // 2026-10-31 部署标签竞态自检（提测资料实害）；2026-11-03 升级自动自愈：副本
-    //   目录刻意 Low（沙箱可写面，OI 继承）——新落 exe 生即 Low，守卫 5 分钟拍点
-    //   前启动的实例整进程 Low，子进程受 No-Write-Up 限制无法写任何 Medium 工程
-    //   （选工程对话框里新建文件夹都被拒，2026-11-03 用户实害）。旧版仅弹告警
-    //   引导手工重启；现检测到 Low 即自动重启自愈（exe 标签此刻已被守卫修复，
-    //   重启即 Medium）——本块置于启动页之前，用户仅感知窗口重开一次。带
-    //   --il-relaunch 防循环：重启后仍 Low（守卫拍点未到）则告警说明并按旧口径
-    //   继续运行（Low 态仍可看日志/只读操作，不二次重启）。
+    // 2026-10-31 部署标签竞态自检；2026-11-19 v2 守卫桥自愈：副本目录刻意 Low
+    //   （沙箱可写面，OI 继承）——新落 exe 生即 Low，守卫 5 分钟拍点前启动的
+    //   实例整进程 Low，受 No-Write-Up 限制无法写任何 Medium 工程（选工程对话
+    //   框里新建文件夹都被拒）。实测证明 Low 进程重启自身永远仍 Low（子 IL=
+    //   min(父IL,exe标签)，旧版 QProcess 自愈无效），现改为：自修标签 → 触发
+    //   守卫计划任务（Medium）拉起新实例 → 交接退出；守卫不可用则告警（标签
+    //   已自修，直接重启即可，无需等待拍点）。本块置于启动页之前。
     {
         HANDLE hTok = nullptr;
         bool bLowIl = false;
@@ -415,35 +607,40 @@ int main(int argc, char* argv[]) {
             }
             CloseHandle(hTok);
         }
-        if (bLowIl) {
-            bool bRelaunched = app.arguments().contains(
-                QStringLiteral("--il-relaunch"));   // GetCommandLineW 解码，中文安全
-            if (bRelaunched) {
-                QMessageBox stWarn;
-                stWarn.setIcon(QMessageBox::Warning);
-                QFont fWarn = stWarn.font();
-                fWarn.setPointSize(11);   // 全局 UI 11 号
-                stWarn.setFont(fWarn);
-                stWarn.setWindowTitle(QStringLiteral("程序完整性异常"));
-                stWarn.setText(QStringLiteral(
-                    "AutoCode 仍以 Low 完整性运行（exe 标签竞态：自动重启后未恢复，"
-                    "守卫任务可能尚未修复 exe 标签）。本次会话将无法写入任何工程"
-                    "文件（新建文件夹/创建文件会被拒绝）。\n\n"
-                    "请等待几分钟（守卫 5 分钟拍点）后关闭并重新启动 AutoCode。"));
-                stWarn.exec();   // 告警后继续运行（只读操作可用，不二次重启）
-            } else {
-                qDebug() << "[IL] Low integrity on start -> relaunch self as Medium";
-                // 原样透传启动参数（--no-launcher 等不能丢）+ 追加防循环标记；
-                //   arguments() 经 GetCommandLineW 解码，中文参数安全。
-                QStringList aRelaunch = app.arguments();
-                if (!aRelaunch.isEmpty()) {
-                    aRelaunch.removeFirst();   // argv[0]=自身路径，startDetached 已单独传
-                }
-                aRelaunch << QStringLiteral("--il-relaunch");
-                QProcess::startDetached(
-                    QCoreApplication::applicationFilePath(), aRelaunch);
-                return 0;   // 立即退出，新进程接手走启动页
+        // 交接落笔：--il-relaunch=<id> 实例（通常 Medium）启动即写 done，等待中
+        //   的旧实例见即退出；取最后一个 --il-relaunch（守卫多次接力以最新为准）。
+        QString sHandoffId;
+        for (const QString& sArg : app.arguments()) {
+            if (sArg.startsWith(QStringLiteral("--il-relaunch"))) {
+                const int iEq = sArg.indexOf(QLatin1Char('='));
+                sHandoffId = iEq >= 0 ? sArg.mid(iEq + 1) : QStringLiteral("0");
             }
+        }
+        if (!sHandoffId.isEmpty()) {
+            IlWriteHandoffDone(sHandoffId);
+        }
+        if (bLowIl) {
+            qDebug() << "[IL] Low integrity on start -> fix label + guard relaunch";
+            IlFixExeLabelToMedium(QCoreApplication::applicationFilePath());
+            QStringList aOrig = app.arguments();
+            if (!aOrig.isEmpty()) {
+                aOrig.removeFirst();   // argv[0]=自身路径，请求行里单独携带
+            }
+            if (IlGuardRelaunchAndWait(aOrig)) {
+                return 0;   // 新 Medium 实例已接手，本进程退场
+            }
+            QMessageBox stWarn;
+            stWarn.setIcon(QMessageBox::Warning);
+            QFont fWarn = stWarn.font();
+            fWarn.setPointSize(11);   // 全局 UI 11 号
+            stWarn.setFont(fWarn);
+            stWarn.setWindowTitle(QStringLiteral("程序完整性异常"));
+            stWarn.setText(QStringLiteral(
+                "AutoCode 本次以 Low 完整性启动（部署标签竞态），已自动修复 "
+                "exe 标签，但标签守卫未响应，无法自动重启。\n本次会话无法写入"
+                "任何工程文件（新建文件夹/创建文件会被拒绝）。\n\n请关闭 "
+                "AutoCode 后立即重新启动（无需等待）。"));
+            stWarn.exec();   // 告警后继续运行（只读操作可用）
         }
     }
 

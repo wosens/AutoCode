@@ -187,6 +187,15 @@ CCodeSyntaxView::CCodeSyntaxView(QWidget* a_pParent) : QWidget(a_pParent) {
 #ifdef Q_OS_WIN
     if (EnsureSdk()) {
         // winId() 强制本 Widget 落原生 HWND（CvcCreate 需要父窗口句柄）。
+        // 2026-11-12 主窗拖动/缩放全废根治（勿回退）：winId() 的 Qt 规约是
+        //   「本 Widget 及其整条祖先链」全部原生化——实测主窗中央区/分割条/
+        //   左面板/标题条连底部状态栏全变 WS_CHILD 原生子窗，物理点击恒落
+        //   最内层原生子上（HTCLIENT），顶层 nativeEvent 的 WM_NCHITTEST
+        //   再也收不到 → frameless 标题栏拖动与边缘缩放彻底失灵（WindowFromPoint
+        //   直探实证，预览页开过代码文件的实例必中）。WA_DontCreateNativeAncestors
+        //   令仅本 Widget 落原生、祖先保持 alien（Qt 为此场景的官方开关），
+        //   CvcCreate 拿本 Widget 自己的 HWND 不受影响。
+        setAttribute(Qt::WA_DontCreateNativeAncestors, true);
         m_hView = Sdk().pfnCvcCreate(reinterpret_cast<void*>(winId()),
                                      0, 0, qMax(width(), 16), qMax(height(), 16));
         if (m_hView == nullptr) {

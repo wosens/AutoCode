@@ -4,6 +4,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QUrl>
+#include <QNetworkProxy>
 
 // CodexHarness 本地 HTTP 代理（第四后端，2026.08.21）。
 //
@@ -68,9 +69,13 @@ public:
 
     // 监听 127.0.0.1:0（随机端口）；a_sTargetBase = 网关 base_url（仅 http）。
     // a_sWorkDir=本阶段会话工作目录（2026-10-31 相对 workdir 校验基准；空=放行）。
+    // a_upProxy=上游代理（2026-11-13 LLM 代理：模型条目勾「使用代理」且全局代理
+    //   生效时由 runner 传入 HttpProxy；QTcpSocket 经 HTTP CONNECT 隧道连网关。
+    //   NoProxy/缺省=直连——2026.08.21 起系统代理曾致直连网关被劫，故缺省恒直连）。
     // 已在监听时先关旧再重听（一阶段一起停）。失败返回 false。
     bool Start(const QUrl& a_sTargetBase, int a_iMaxTokens,
-               const QString& a_sWorkDir = QString());
+               const QString& a_sWorkDir = QString(),
+               const QNetworkProxy& a_upProxy = QNetworkProxy(QNetworkProxy::NoProxy));
 
     quint16 Port() const { return m_uPort; }
 
@@ -139,6 +144,7 @@ private:
     QUrl  m_urlTarget;
     int   m_iMaxTokens = 32768;
     QString m_sWorkDir;      // 2026-10-31 会话工作目录（相对 workdir 校验基准）
+    QNetworkProxy m_upProxy; // 2026-11-13 上游代理（NoProxy=直连；Start 传入）
     quint16 m_uPort = 0;
 
     void ScanUsage(SConn* a_pConn, const QByteArray& a_pChunk);

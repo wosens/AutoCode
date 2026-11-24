@@ -782,7 +782,10 @@ void CCodexRunner::StartStage(const QString& a_sWorkDir,
                             "已改按工程目录执行").arg(a_sBadDir));
                     });
         }
-        if (m_pProxy->Start(urlBase, CodexEffMaxTokensFor(pAct), a_sWorkDir)) {
+        if (m_pProxy->Start(urlBase, CodexEffMaxTokensFor(pAct), a_sWorkDir,
+                             CAgentRunnerBase::ProxyFromUrl(
+                                 CAgentRunnerBase::ResolveLlmProxyUrl(
+                                     pAct != nullptr ? pAct->bUseProxy : false)))) {
             aArgs << "-c" << QStringLiteral("model_providers.%1.base_url=%2")
                          .arg(CodexEffProviderFor(pAct, iUse), m_pProxy->ProxyBaseUrl());
             emit sigInfo(QStringLiteral("[system/codex] 本地输出上限代理：127.0.0.1:%1 → %2"
@@ -812,6 +815,17 @@ void CCodexRunner::StartStage(const QString& a_sWorkDir,
     const QString sEffKey = CodexEffApiKeyFor(pAct);
     if (!sEffKey.isEmpty()) {
         oEnv.insert(QStringLiteral("OPENAI_API_KEY"), sEffKey);
+    }
+    // 2026-11-13 模型级代理：https/responses 直连路由的 codex 自身请求也过代理
+    //   （codex-cli reqwest 认 HTTPS_PROXY；http+chat 路由走本地 CCodexProxy，
+    //   代理在上游 socket 侧已生效，此处注入对 codex 无害——NO_PROXY 已免回环）。
+    {
+        const QString sPxUrl = CAgentRunnerBase::ResolveLlmProxyUrl(
+            pAct != nullptr ? pAct->bUseProxy : false);
+        if (!sPxUrl.isEmpty()) {
+            CAgentRunnerBase::InjectLlmProxyEnv(oEnv, sPxUrl);
+            emit sigInfo(QStringLiteral("[system/codex] LLM 请求经代理：%1").arg(sPxUrl));
+        }
     }
     oEnv.insert(QStringLiteral("PYTHONUTF8"), QStringLiteral("1"));
     oEnv.insert(QStringLiteral("PYTHONIOENCODING"), QStringLiteral("utf-8"));

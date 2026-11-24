@@ -1,4 +1,4 @@
-#include "CMainWindow.h"
+﻿#include "CMainWindow.h"
 
 #include <QLabel>
 #include <QMenu>
@@ -245,6 +245,7 @@ static void ApplyDshCustomModels(const QList<SDshModelEntry>& a_aModels, int a_i
         stM.sModelId = stE.sModelId;
         stM.iCtx     = stE.iCtx;
         stM.iMaxTok  = stE.iMaxTok;
+        stM.bUseProxy = stE.bUseProxy;   // 2026-11-13 条目级代理开关透传
         aRunnerModels.append(stM);
     }
     CDeepSeekRunner::SetCustomModels(aRunnerModels, a_iActive);
@@ -426,6 +427,7 @@ void CMainWindow::ApplySharedModelsToRunners() {
         CHermesRunner::SetHermesBaseUrl(stE.sBaseURL);
         CHermesRunner::SetHermesApi(stE.sApi);   // 2026.09.21 协议感知：anthropic 端点 → config.yaml api_mode
         CHermesRunner::SetHermesRuntimeLimits(stE.iCtx, stE.iMaxTok);
+        CHermesRunner::SetHermesModelUseProxy(stE.bUseProxy);   // 2026-11-13 条目级代理开关
     }
     // 2026-10-05 共享表同步推给面板：右键「选择模型」菜单列条目 + 上下文进度条模型名
     //   兜底/即时刷新（启动/热重载/设置保存/右键切换四路都会走到这里；面板可能尚未
@@ -444,6 +446,13 @@ void CMainWindow::ApplySharedModelsToRunners() {
         m_pExecPanel->SetPromptLimits(m_pPm->LoadAdhocPromptCtxPctMax(),
                                       m_pPm->LoadAdhocPromptTokMax());
     }
+    // 2026-11-13 LLM 代理定义重应用（启动/热重载/设置保存/右键切换四路同源）：
+    //   全局档位 + 自定义地址/端口 → runner 静态槽；勾了「使用代理」的模型条目
+    //   下一轮 StartStage 烘焙 env（长驻进程不重烘——claude/pi 每轮新进程即生效，
+    //   DSH 冷启动时生效，与模型切换同语义）。
+    CAgentRunnerBase::SetLlmProxyConfig(m_pPm->LoadProxyMode(),
+                                        m_pPm->LoadProxyHost(),
+                                        m_pPm->LoadProxyPort());
 }
 
 // 2026-10-05 上下文进度条右键「选择模型」：共享当前项换 a_iIndex（下标口径 = 面板
@@ -2100,11 +2109,16 @@ void CMainWindow::OpenFindReplaceDialog(bool a_bReplace) {
     // 范围分派：0=全部 → 源码根（工程+关联）+ 日志根；1=本项目 → 仅源码根
     //   （维持旧口径，不搜日志）；2=任务和助手日志 → m_aRoots 留空，仅日志根
     //   （引擎据空根跳过源码树遍历）。
+    // 范围分派：0=全部 → 源码根（工程+关联）+ 日志根；1=本项目 → 仅工程根
+    //   （维持旧口径，不搜日志）；2=任务和助手日志 → m_aRoots 留空，仅日志根
+    //   （引擎据空根跳过源码树遍历）；3=关联项目（2026-11-07 同日四改）→ 仅
+    //   关联根（不含工程根本身；无关联根=空列表=搜不到结果），不搜日志。
     const int iScope = stDlg.Scope();
-    if (iScope != 2) {
-        stTask.m_aRoots = CollectSearchRoots(iScope);
+    const QString sProjDir = m_pPm != nullptr ? m_pPm->ProjectDir() : QString();
+    if (iScope == 0 || iScope == 1 || iScope == 3) {
+        stTask.m_aRoots = CProjectManager::SearchRootsFor(sProjDir, iScope);
     }
-    if (iScope != 1) {
+    if (iScope == 0 || iScope == 2) {
         stTask.m_aLogRoots = CollectLogRoots();
         stTask.m_aLogFileNames = CFileSearcher::LogFileNames();
     }
@@ -2114,43 +2128,13 @@ void CMainWindow::OpenFindReplaceDialog(bool a_bReplace) {
     m_pExecPanel->StartFileSearch(stTask);
 }
 
-QStringList CMainWindow::CollectSearchRoots(int a_iScope) const {
-    // 0=全部：工程根 + explorer.json 的关联根（面板同源持久化；直接读文件，
-    //   避免依赖资源管理器面板的加载状态）；1=本项目：仅工程根。
-    if (m_pPm == nullptr) {
-        return QStringList();
-    }
-    const QString sProj = QDir::cleanPath(m_pPm->ProjectDir());
-    QStringList aRoots{sProj};
-    if (a_iScope != 0) {
-        return aRoots;
-    }
-    QFile fJson(QDir(sProj).filePath(QStringLiteral(".autodev/explorer.json")));
-    if (!fJson.open(QIODevice::ReadOnly)) {
-        return aRoots;   // 无关联根档 = 仅工程根
-    }
-    const QJsonDocument oDoc = QJsonDocument::fromJson(fJson.readAll());
-    fJson.close();
-    if (!oDoc.isObject()) {
-        return aRoots;
-    }
-    const QJsonArray aArr = oDoc.object().value(QStringLiteral("roots")).toArray();
-    for (const QJsonValue& v : aArr) {
-        const QString sRoot = QDir::cleanPath(v.toString().trimmed());
-        if (!sRoot.isEmpty()
-            && QString::compare(sRoot, sProj, Qt::CaseInsensitive) != 0
-            && QFileInfo(sRoot).isDir()) {
-            aRoots.append(sRoot);
-        }
-    }
-    return aRoots;
-}
-
 QStringList CMainWindow::CollectLogRoots() const {
-    // 各搜索根（工程根+关联根，口径同 CollectSearchRoots(0)）下的 .autodev；
+    // 各搜索根（工程根+关联根，口径同 CProjectManager::SearchRootsFor(…,0)）下的 .autodev；
     //   不存在的跳过（关联项目可能无 .autodev，引擎侧存在性再核一遍）。
     QStringList aOut;
-    const QStringList aRoots = CollectSearchRoots(0);
+    // 2026-11-07（同日四改）CollectSearchRoots 逻辑挪入工程层静态 SearchRootsFor。
+    const QStringList aRoots = CProjectManager::SearchRootsFor(
+        m_pPm != nullptr ? m_pPm->ProjectDir() : QString(), 0);
     for (const QString& sRoot : aRoots) {
         const QString sLog = QDir::cleanPath(
             QDir(sRoot).filePath(QStringLiteral(".autodev")));
@@ -2463,6 +2447,9 @@ void CMainWindow::OnSettings() {
     m_pPm->SaveDshModels(stDlg.DshModels(), stDlg.DshActiveModel());
     m_pPm->SaveWebSearch(stDlg.WebSearch());
     m_pPm->SaveExpertAssistant(stDlg.ExpertAssistant());
+    // 2026-11-13 代理设置落盘（[Agent] ProxyMode/Host/Port；ApplySharedModelsToRunners
+    //   尾部统一重应用到 runner 静态槽，对勾选代理的模型条目下一轮生效）。
+    m_pPm->SaveProxyConfig(stDlg.ProxyMode(), stDlg.ProxyHost(), stDlg.ProxyPort());
     // 2026-10-08 claude 跟随共享表开关（大模型页）：落盘即重应用（含 runner 静态槽）。
     m_pPm->SaveClaudeFollowShared(stDlg.ClaudeFollowShared());
     m_pPm->SaveAutoCompactPct(stDlg.AutoCompactPct());
@@ -2798,6 +2785,7 @@ void CMainWindow::OnSettings() {
             CHermesRunner::SetHermesApi(stE.sApi);   // 2026.09.21 协议感知：anthropic 端点 → config.yaml api_mode
             CHermesRunner::SetHermesRuntimeLimits(
                 CHermesRunner::ClampCtx(stE.iCtx), CHermesRunner::ClampMaxTok(stE.iMaxTok));
+            CHermesRunner::SetHermesModelUseProxy(stE.bUseProxy);   // 2026-11-13 条目级代理开关
         }
     }
     // 保存后仍不可用 → 立即警告兜底（口径同 DSH/Pi/Codex）。

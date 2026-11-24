@@ -108,6 +108,21 @@ public:
     //   跳过专家模式深度链——规划/验证是改码场景的质量保障，对查询纯属干扰。
     //   只判用户原文，不判注入规则后的合成提示词。公开静态供回归测试。
     static bool IsAdhocQueryPrompt(const QString& a_sText);
+    // 2026-11-11 确认/收尾类启发式（PixelPorter 实害）：确认/告知型消息（「我取消
+    //   VMware的拉伸模式就可以了」= 问题已解决、无需行动）此前落入查询判定默认
+    //   false → 被专家深度链当成新任务：规划自造需求 → 验证按自造标准 FAIL →
+    //   回炉零变更 →「回炉无进展」空转 44 分钟。命中确认类跳过深度链直投纯对话。
+    //   保守口径：长句/分句复合句/含改码或查询信号/含否定词一律不判确认（宁放
+    //   勿杀——漏判成本是深链内规划轮 PLAN:NOP 兜底一轮，误判成本是用户请求被
+    //   无视）。只判用户原文。公开静态供回归测试。
+    static bool IsAdhocAckPrompt(const QString& a_sText);
+    // 2026-11-11 死结护栏（GitLab 实害：专家链「回炉无进展」×裸「继续」泵空转）：
+    //   分类「继续」类短指令——Bare=裸继续词（死结置位时被拦，须显式确认）；
+    //   Force=放行词（「仍然继续」等，确认后强制再跑一轮）；None=其余（实质性
+    //   指令，自然清死结标志）。只判用户原文（≤16 字剥标点后整词匹配，长句恒
+    //   None）。公开静态供回归测试。
+    enum class EContinueKind { None, Bare, Force };
+    static EContinueKind ClassifyContinuePrompt(const QString& a_sText);
     // 2026.10.02 深链辅助轮（规划/验证）assistant 输出压缩：≤360 字原样；超长保
     //   首 300 字+尾注折叠说明（结论以事件判定行为准）。防验证长文刷屏淹没
     //   执行结论（用户需求：结论一眼可见、验证日志不夹在中间）。
@@ -574,6 +589,14 @@ private:
         bool                  bDeepExecBlocked = false;
         QString               sDeepExecBlockDetail;
         QString               sDeepLastFp;
+        // 2026-11-11 死结护栏（GitLab 实害）：回炉无进展终止计数与待确认标志——
+        //   deep_noprogress 时 iDeepNoProgress++ 且 bDeepWaitUser=true；此后裸「继续」
+        //   被 SubmitAdhoc 拦下（防「继续→空转一轮」死循环泵：实测 5 次「继续」=5 轮
+        //   规划-执行-验证-回炉全空转，还逼出 Agent「连续继续=授权重装 Docker」的
+        //   危险升级）；「仍然继续」显式确认放行一轮；实质性新指令清零。非持久化
+        //   （换档重建后自然复位）。
+        int                   iDeepNoProgress = 0;
+        bool                  bDeepWaitUser = false;
     };
     SAdhocSession* AdhocSess(const QString& a_sAsstId, bool a_bCreate = false);  // 取会话（bCreate=无则建）
     void EnsureAdhocRunner(SAdhocSession& a_S);   // 懒创建该会话 runner 并连信号（id 注入路由）

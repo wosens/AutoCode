@@ -110,7 +110,7 @@ CChatListView::CChatListView(QWidget* a_pParent)
         // 子控件不随内容滚动、浮层会错位——收起一并消除
         if (m_pOverlay != nullptr && m_pOverlay->isVisible())
             closeOverlay();
-        m_bAtBottom = val >= verticalScrollBar()->maximum() - 4;
+        m_bAtBottom = val >= verticalScrollBar()->maximum() - kAtBottomTol;
         m_pBandTimer->start();               // start() 重启即节流
     });
     connect(pBar, &QScrollBar::rangeChanged, this, [this](int, int iMax) {
@@ -390,8 +390,14 @@ void CChatListView::closeOverlay()
     m_pOverlay = nullptr;                    // QPointer 双保险
     m_iOverlayRow = -1;
     // 贴底粘滞还原（openOverlay 开层时置 false）：仍停在底部则恢复自动跟随，
-    // 否则保持脱离（用户上翻态）——口径与 valueChanged 的 ±4 判定一致
-    m_bAtBottom = verticalScrollBar()->value() >= verticalScrollBar()->maximum() - 4;
+    // 否则保持脱离（用户上翻态）——口径与 valueChanged 的 AtBottom 判定一致
+    m_bAtBottom = AtBottom();
+}
+
+bool CChatListView::AtBottom() const
+{
+    const QScrollBar* pBar = verticalScrollBar();
+    return pBar->value() >= pBar->maximum() - kAtBottomTol;
 }
 
 void CChatListView::mouseDoubleClickEvent(QMouseEvent* a_ev)

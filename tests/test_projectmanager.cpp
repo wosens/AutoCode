@@ -13,6 +13,10 @@
 #include <QTabWidget>
 #include <QComboBox>       // 2026-10-08 思考强度下拉用例
 #include <QLineEdit>       // 2026-10-20 模型表双击用例（编辑器判型）
+#include <QSpinBox>        // 2026-11-13 代理设置用例（端口控件判型）
+#include <QProcessEnvironment>   // 2026-11-13 代理注入用例
+#include <QNetworkProxy>   // 2026-11-13 ProxyFromUrl 往返用例
+#include "agent/CAgentRunnerBase.h"   // 2026-11-13 代理解析/注入静态口
 #include <QTimer>          // 2026-10-20 双击开编辑对话框用例（嵌套循环内关闭模态）
 #include <QProcess>        // 2026-10-21 沙箱遗留标签恢复用例（icacls 造现场/应用命令）
 #include <QMainWindow>       // 2026.09.26 设置对话框几何漂移用例（父窗口）
@@ -53,6 +57,48 @@ private slots:
 
     // 2026.10.28 临时文件统一根（用户指令：exe 同级 ~Temperary，30 天清扫）：
     //   根路径/唯一文件名/超期清扫（根内旧删新留）+ 系统临时目录遗留 autocode_* 同清。
+    // 2026-11-07（同日四改）查找范围「关联项目」=3 的根解析（自 CMainWindow
+    //   挪入工程层静态 SearchRootsFor）：0=工程+关联 / 1=仅工程 / 3=仅关联
+    //   （无关联根=空列表；不存在目录与工程根本身剥除；2=日志范围不适用，
+    //   兑底仅工程根）。
+    void testSearchRootsForScope3() {
+        QTemporaryDir stDir;
+        QVERIFY(stDir.isValid());
+        const QString sProj = QDir::cleanPath(stDir.path());
+        // 造一个真实存在的关联根目录。
+        const QString sAssoc = QDir(sProj).filePath(QStringLiteral("assoc-lib"));
+        QVERIFY(QDir().mkpath(sAssoc));
+
+        // ① 无 explorer.json：0=仅工程；1=仅工程；3=空（无关联可搜）。
+        QCOMPARE(CProjectManager::SearchRootsFor(sProj, 0),
+                 QStringList{sProj});
+        QCOMPARE(CProjectManager::SearchRootsFor(sProj, 1),
+                 QStringList{sProj});
+        QVERIFY(CProjectManager::SearchRootsFor(sProj, 3).isEmpty());
+
+        // ② 有 explorer.json（roots 含真实目录+不存在目录+工程根本身）。
+        QVERIFY(QDir().mkpath(QDir(sProj).filePath(QStringLiteral(".autodev"))));
+        QFile f(QDir(sProj).filePath(QStringLiteral(".autodev/explorer.json")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QStringLiteral(
+                    R"({"roots":["%1","%1/nonexist","%2"]})")
+                    .arg(sProj, sAssoc).toUtf8());
+        f.close();
+        const QStringList aAll = CProjectManager::SearchRootsFor(sProj, 0);
+        QCOMPARE(aAll.size(), 2);
+        QCOMPARE(aAll.first(), sProj);
+        QCOMPARE(aAll.last(), QDir::cleanPath(sAssoc));
+        QCOMPARE(CProjectManager::SearchRootsFor(sProj, 1),
+                 QStringList{sProj});
+        // scope 3：仅关联根（剥工程根；不存在目录不收）。
+        const QStringList aAssoc = CProjectManager::SearchRootsFor(sProj, 3);
+        QCOMPARE(aAssoc.size(), 1);
+        QCOMPARE(aAssoc.first(), QDir::cleanPath(sAssoc));
+        // 2=日志范围不产生源码根——兑底仅工程根（主窗口该档不调此函数）。
+        QCOMPARE(CProjectManager::SearchRootsFor(sProj, 2),
+                 QStringList{sProj});
+    }
+
     void testTempPathsRootAndSweep() {
         // ① 根目录：exe 同级 ~Temperary，调用后存在
         const QString sRoot = CTempPaths::Dir();
@@ -1026,7 +1072,8 @@ private slots:
             // 2026-10-08 设置页模型表收敛：四后端页的模型树全部取消，唯一树在「大模型」页。
             QCOMPARE(aTrees.size(), 1);
             for (QTreeWidget* pTree : aTrees) {
-                QCOMPARE(pTree->columnCount(), 7);
+                // 2026-11-13 代理列加入：8 列（显示名/接入点/API/模型ID/上下文/最大输出/代理/当前）。
+                QCOMPARE(pTree->columnCount(), 8);
                 QHeaderView* pHdr = pTree->header();
                 for (int i = 0; i < pTree->columnCount(); ++i) {
                     QCOMPARE(pHdr->sectionResizeMode(i), QHeaderView::Interactive);
@@ -1063,7 +1110,7 @@ private slots:
             QWindow* pWin = stDlg.windowHandle();
             QVERIFY(pWin != nullptr);
             const QList<QTreeWidget*> aTrees = stDlg.findChildren<QTreeWidget*>();
-            const QList<int> aDef = {130, 190, 125, 100, 75, 75, 42};   // 各列缺省宽
+            const QList<int> aDef = {130, 190, 125, 100, 75, 75, 48, 42};   // 各列缺省宽（含代理列）
             for (QTreeWidget* pTree : aTrees) {
                 // QTabWidget 非当前页的控件是隐藏的（事件不投递），先把所在页切到前台
                 for (QWidget* pW = pTree->parentWidget(); pW != nullptr; pW = pW->parentWidget()) {
@@ -1077,8 +1124,8 @@ private slots:
                 QHeaderView* pHdr = pTree->header();
                 // 逐列拖每条分隔线（含接入点/请求地址列，iCol=1；末列 stretch 不拖）：
                 //   每列先复位缺省再拖，避免前一次拖拽累计漂移边界位置。
-                for (int iCol = 0; iCol < 6; ++iCol) {
-                    for (int j = 0; j < 7; ++j) {
+                for (int iCol = 0; iCol < 7; ++iCol) {
+                    for (int j = 0; j < 8; ++j) {
                         pTree->setColumnWidth(j, aDef[j]);
                     }
                     QApplication::processEvents();
@@ -1246,7 +1293,99 @@ private slots:
     // 2026-10-08 四后端思考强度/思考预算设置接通（DSH/Codex/Hermes 下拉 + claude 预算框）：
     //   默认空/0、落盘回填、选项集合三段。接通前为半截工程（runner 注入/config 存取在，
     //   UI 与主窗口接线缺，设置页无任何入口）。
+    void testLlmProxySettingsAndEntries() {
+        // ① 默认态：不启动代理、未配置地址/端口；未勾选模型的代理解析恒空。
+        {
+            CProjectManager stPm;
+            CSettingsDialog stDlg(&stPm);
+            QCOMPARE(stDlg.ProxyMode(), 0);
+            QVERIFY(stDlg.ProxyHost().isEmpty());
+            QCOMPARE(CAgentRunnerBase::ResolveLlmProxyUrl(true), QString());
+            QCOMPARE(CAgentRunnerBase::ResolveLlmProxyUrl(false), QString());
+        }
+        // ② 落盘 → 回填：自定义代理档 + 地址/端口；地址/端口控件随档位启停。
+        {
+            CProjectManager stPm;
+            QVERIFY(stPm.SaveProxyConfig(2, QStringLiteral(" 127.0.0.1 "), 7890));
+            QCOMPARE(stPm.LoadProxyMode(), 2);
+            QCOMPARE(stPm.LoadProxyHost(), QStringLiteral("127.0.0.1"));
+            QCOMPARE(stPm.LoadProxyPort(), 7890);
+            CSettingsDialog stDlg(&stPm);
+            QCOMPARE(stDlg.ProxyMode(), 2);
+            QCOMPARE(stDlg.ProxyHost(), QStringLiteral("127.0.0.1"));
+            QCOMPARE(stDlg.ProxyPort(), 7890);
+            // 自定义档：地址/端口可编；切到不启动 → 置灰但值保留。
+            QLineEdit* pHost = nullptr;
+            QSpinBox* pPort = nullptr;
+            QComboBox* pPx = nullptr;
+            for (QComboBox* pC : stDlg.findChildren<QComboBox*>()) {
+                if (pC->count() == 3 && pC->itemText(0) == QStringLiteral("不启动代理")) { pPx = pC; }
+            }
+            for (QLineEdit* pE : stDlg.findChildren<QLineEdit*>()) {
+                if (pE->placeholderText().contains(QStringLiteral("代理地址"))) { pHost = pE; }
+            }
+            for (QSpinBox* pS : stDlg.findChildren<QSpinBox*>()) {
+                if (pS->maximum() == 65535) { pPort = pS; }
+            }
+            QVERIFY(pPx != nullptr && pHost != nullptr && pPort != nullptr);
+            QVERIFY(pHost->isEnabled() && pPort->isEnabled());
+            pPx->setCurrentIndex(0);
+            QVERIFY(!pHost->isEnabled() && !pPort->isEnabled());
+            QCOMPARE(stDlg.ProxyHost(), QStringLiteral("127.0.0.1"));   // 值保留不清
+        }
+        // ③ 模型条目 Px 键往返：勾选代理的条目保存后重读仍勾选；未勾仍不勾（旧档兼容缺省 false）。
+        {
+            CProjectManager stPm;
+            QList<SDshModelEntry> aModels;
+            SDshModelEntry stA; stA.sDisp = QStringLiteral("A"); stA.sModelId = QStringLiteral("m-a");
+            stA.sBaseURL = QStringLiteral("http://gw/claude"); stA.bUseProxy = true;
+            SDshModelEntry stB; stB.sDisp = QStringLiteral("B"); stB.sModelId = QStringLiteral("m-b");
+            stB.sBaseURL = QStringLiteral("http://gw/claude");   // bUseProxy 缺省 false
+            aModels << stA << stB;
+            QVERIFY(stPm.SaveDshModels(aModels, 0));
+            int iAct = -1;
+            const QList<SDshModelEntry> aBack = stPm.LoadDshModels(&iAct);
+            QCOMPARE(aBack.size(), 2);
+            QVERIFY(aBack.at(0).bUseProxy);
+            QVERIFY(!aBack.at(1).bUseProxy);
+        }
+        // ④ 代理解析链：自定义档生效时勾选模型解析出 URL；未勾/档位 0 恒空。
+        //   （系统档在无系统代理的测试环境返回空——不新言断，避免环境敏感。）
+        {
+            CAgentRunnerBase::SetLlmProxyConfig(2, QStringLiteral("127.0.0.1"), 7890);
+            QCOMPARE(CAgentRunnerBase::ResolveLlmProxyUrl(true),
+                     QStringLiteral("http://127.0.0.1:7890"));
+            QCOMPARE(CAgentRunnerBase::ResolveLlmProxyUrl(false), QString());
+            // 残缺自定义（无端口）→ 空（兑底直连）。
+            CAgentRunnerBase::SetLlmProxyConfig(2, QStringLiteral("h"), 0);
+            QCOMPARE(CAgentRunnerBase::ResolveLlmProxyUrl(true), QString());
+            // 不启动档：勾了也空。
+            CAgentRunnerBase::SetLlmProxyConfig(0, QString(), 0);
+            QCOMPARE(CAgentRunnerBase::ResolveLlmProxyUrl(true), QString());
+            // ⑤ env 注入：URL 空 = 不动环境；非空 = 四键 + NO_PROXY + NODE_USE_ENV_PROXY。
+            QProcessEnvironment oEnv;
+            oEnv.insert(QStringLiteral("HTTP_PROXY"), QStringLiteral("http://old:1"));
+            CAgentRunnerBase::InjectLlmProxyEnv(oEnv, QString());
+            QCOMPARE(oEnv.value(QStringLiteral("HTTP_PROXY")), QStringLiteral("http://old:1"));
+            CAgentRunnerBase::InjectLlmProxyEnv(oEnv, QStringLiteral("http://127.0.0.1:7890"));
+            QCOMPARE(oEnv.value(QStringLiteral("https_proxy")), QStringLiteral("http://127.0.0.1:7890"));
+            QCOMPARE(oEnv.value(QStringLiteral("NODE_USE_ENV_PROXY")), QStringLiteral("1"));
+            QVERIFY(oEnv.value(QStringLiteral("NO_PROXY")).contains(QStringLiteral("127.0.0.1")));
+            // ⑥ URL → QNetworkProxy 往返（CCodexProxy 上游槽用）。
+            const QNetworkProxy pr = CAgentRunnerBase::ProxyFromUrl(QStringLiteral("http://10.1.2.3:8080"));
+            QCOMPARE(pr.type(), QNetworkProxy::HttpProxy);
+            QCOMPARE(pr.hostName(), QStringLiteral("10.1.2.3"));
+            QCOMPARE(pr.port(), 8080);
+            QCOMPARE(CAgentRunnerBase::ProxyFromUrl(QString()).type(), QNetworkProxy::NoProxy);
+            // 还原静态槽（防外溢到同进程其它用例）。
+            CAgentRunnerBase::SetLlmProxyConfig(0, QString(), 0);
+        }
+    }
+
     void testBackendEffortSettings() {
+        // 前置：代理设置回归（2026-11-13 [Agent] ProxyMode/Host/Port + 模型条目 Px 键
+        //   + 代理解析/注入纯函数）。失败会先于 effort 断言报出，便于定位。
+        testLlmProxySettingsAndEntries();
         // ① 空配置 → 默认项（getter 空/0）。
         {
             CProjectManager stPm;
@@ -1409,6 +1548,7 @@ private slots:
     //   offscreen 无原生窗口漂移不发生，QSKIP（口径同 test_execpanel recentDialogGeometryNoDrift）。
     void settingsDialogGeometryNoDrift();
     void testDshRestoreNeutralSecurity();   // 2026-10-21 沙箱遗留标签中性恢复
+    void dshPatchPersonaSuffixNoUpstreamVars();   // 2026-11-15 部署 patch 禁用上游已删模板变量
     void testGuideBodyTextAndBudget();      // 2026-10-22 guide 篇幅约束（纯逻辑）
     void testGuideCompactHashRoundTrip();   // 2026-10-22 压缩哈希/水位线共存
 };
@@ -1558,6 +1698,38 @@ void CTestProjectManager::testGuideCompactHashRoundTrip() {
         QCOMPARE(stPm.LoadGuideSyncLines(), 43);
         QCOMPARE(stPm.LoadGuideCompactHash(), QStringLiteral("abc123"));
     }
+
+// 2026-11-15 周报工程实害回归：DSH 上游 0.2.2-rc.3 起删掉 {{cwd}} 模板变量
+//   （agent-loop 只注册 provider/model），而部署层 sdk.autocode.patch.yml 的
+//   personaSuffix 还在引用 {{cwd}} → 每轮调用以 unknown prompt variable 炸掉。
+//   修法是改用 !!js 组合层求值（DSH_CWD）。本用例锁死：随测试 exe 部署的
+//   patch（Execute/Release/dsh/，与主 exe 同口径）personaSuffix 行不得含 {{。
+void CTestProjectManager::dshPatchPersonaSuffixNoUpstreamVars() {
+    const QString sPatch = QCoreApplication::applicationDirPath()
+        + QStringLiteral("/dsh/sdk.autocode.patch.yml");
+    if (!QFile::exists(sPatch)) {
+        QSKIP("部署 patch 不存在（非标准布局），跳过");
+    }
+    QFile fPatch(sPatch);
+    QVERIFY2(fPatch.open(QIODevice::ReadOnly | QIODevice::Text),
+             qUtf8Printable(QStringLiteral("patch 不可读: %1").arg(sPatch)));
+    bool bFound = false;
+    while (!fPatch.atEnd()) {
+        const QString sLine = QString::fromUtf8(fPatch.readLine());
+        if (!sLine.contains(QStringLiteral("personaSuffix"))) {
+            continue;
+        }
+        bFound = true;
+        QVERIFY2(!sLine.contains(QStringLiteral("{{")),
+                 qUtf8Printable(QStringLiteral("personaSuffix 仍引用上游模板变量（上游已删 {{cwd}}，必炸）: %1")
+                                   .arg(sLine.trimmed())));
+        QVERIFY2(sLine.contains(QStringLiteral("DSH_CWD")),
+                 qUtf8Printable(QStringLiteral("personaSuffix 应经 !!js 取 DSH_CWD: %1")
+                                   .arg(sLine.trimmed())));
+        break;
+    }
+    QVERIFY2(bFound, "部署 patch 缺 personaSuffix 配置项");
+}
 
 QTEST_MAIN(CTestProjectManager)
 #include "test_projectmanager.moc"

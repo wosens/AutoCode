@@ -3288,6 +3288,32 @@ void CTaskOrchestrator::SubmitAdhoc(const QString& a_sAsstId, const QString& a_s
     if (a_sText.trimmed().isEmpty()) {
         return;
     }
+    // 2026-11-11 死结护栏（GitLab 实害）：专家链「回炉无进展」终止后，裸「继续」
+    //   会重启一条注定同样终局的链（规划→执行→验证FAIL→回炉→零变更→终止）。
+    //   死结置位时：裸继续被拦并给指引（不消耗轮次）；「仍然继续」显式确认后
+    //   放行一轮（再无进展将再次置位拦截）；实质性新指令自然清标志正常执行。
+    //   非深链会话无此标志，零影响。
+    if (pS->bDeepWaitUser) {
+        const EContinueKind eKind = ClassifyContinuePrompt(a_sText);
+        if (eKind == EContinueKind::Bare) {
+            emit sigAdhocEvent(a_sAsstId, QStringLiteral("wait_user_hold"),
+                QStringLiteral("⏸ 已拦下重复「继续」（第 %1 次回炉无进展后）：上一轮已判定"
+                               "为环境/需求死结，程序化路径可能已穷尽（常见＝需要你先完成"
+                               "手动操作，如拖拽托盘图标/目检确认）。请先完成验证报告要求"
+                               "的手动动作；确认要程序化重试请发「仍然继续」，或直接给出"
+                               "新的具体指令").arg(pS->iDeepNoProgress));
+            emit sigAdhocFinished(a_sAsstId);   // DoAdhocSend 已置运行态，归零（同未起轮拒绝口径）
+            return;
+        }
+        pS->bDeepWaitUser = false;
+        if (eKind == EContinueKind::Force) {
+            emit sigAdhocEvent(a_sAsstId, QStringLiteral("wait_user_release"),
+                QStringLiteral("↻ 已确认强制继续（死结后重试）——若本轮仍回炉无进展"
+                               "将再次拦下确认"));
+        } else {
+            pS->iDeepNoProgress = 0;   // 实质性新指令：语境已变，死结计数清零
+        }
+    }
     if (m_pPm == nullptr || m_pPm->ProjectDir().isEmpty()) {
         emit sigAdhocEvent(a_sAsstId, QStringLiteral("warn"),
             QStringLiteral("请先打开一个工程再使用助手"));
@@ -3451,7 +3477,17 @@ void CTaskOrchestrator::SubmitAdhoc(const QString& a_sAsstId, const QString& a_s
             ? g_iAdhocDeepOverride
             : ((a_iPerm != PermReadOnly && m_pPm != nullptr
                     && m_pPm->LoadExpertAssistant()) ? 1 : 0);
-        if (iDeep == 1 && IsAdhocQueryPrompt(a_sText)) {
+        if (iDeep == 1 && IsAdhocAckPrompt(a_sText)) {
+            // 2026-11-11 确认类消息跳过深度链（PixelPorter 实害）：确认/收尾型消息
+            //   （「我取消VMware的拉伸模式就可以了」= 问题已解决、无需行动）没有
+            //   可交付物，进深度链必然规划自造需求→验证按自造标准 FAIL→回炉零
+            //   变更→「回炉无进展」空转收场（44 分钟）；直投纯对话行为（后端
+            //   自然应答一句），事件行留痕。规则漏判的新型/复合确认句由规划轮
+            //   PLAN:NOP 出口兜底（见 StartDeepPlan）。
+            emit sigAdhocEvent(a_sAsstId, QStringLiteral("deep_skip_ack"),
+                QStringLiteral("ℹ 确认类消息（问题已解决/无需行动），"
+                               "跳过专家模式深度链（直接回复）"));
+        } else if (iDeep == 1 && IsAdhocQueryPrompt(a_sText)) {
             // 2026.10.02 查询类请求跳过深度链（用户需求：查询功能不需要验证步骤）：
             //   规划/验证是改码质量保障，对查询纯属干扰（多两轮 LLM 往返+验证长文
             //   刷屏）；直投原行为（纯对话模式），事件行留痕。
@@ -3987,6 +4023,17 @@ QString CTaskOrchestrator::BuildTurnConstraints(const SAdhocSession& a_S) const 
     //   --append-system-prompt（系统层，见 CAgentRunnerBase::SetOrchSystemAppend），
     //   其余后端注入 user prompt 尾部。
     QStringList aRules;
+    // 2026-11-11 宿主保护（GitLab 实害，全后端无条件注入）：铁律提示词层兑底——
+    //   机制闸是 pi 守护扩展（autocode-guard.ts tool_call hook + confirm 弹窗，
+    //   见 CPiAgentRunner）；本句覆盖无扩展通道的后端（claude/dsh/codex/hermes）。
+    //   今天实害：助手把 5 个在用实例误判为挂死残留按 PID 名单批量 Stop-Process
+    //   （含自己的宿主），提示词铁律（CLAUDE.md 进程终结纪律）未能拦住。
+    aRules << QStringLiteral(
+        "【宿主保护·最高优先】严禁以任何方式终止 AutoCode 或 AutoCode1 进程"
+        "（taskkill/Stop-Process/kill/TerminateProcess/psutil/process.kill 等统统不行）"
+        "——它们是用户正在使用的宿主程序（可能正跑着其它助手会话），绝不是你的"
+        "测试残留；若排障中认为某 AutoCode 实例挂死，只允许向用户报告并建议重启；"
+        "确需重启实例（如更新部署）也必须先征得用户明确同意，由用户自行操作");
     if (a_S.iPerm != PermReadOnly) {
         aRules << QStringLiteral(
             "【记录】若本轮实际修改了工程源码，结束前用 Edit 向 `.autodev/record.md` 末尾"
@@ -4152,6 +4199,40 @@ void CTaskOrchestrator::OnAdhocToolResult(const QString& a_sAsstId, const QStrin
         }
     }
     emit sigAdhocToolResult(a_sAsstId, a_sResult);
+}
+
+// —— 2026-11-21 压缩用截尾文字记录（用户需求：压缩前先算是否超窗，超出则以窗口
+//    70% 的**末段**素材做摘要）——保尾部（最近的对话对续聊最有价值，旧 20000 字
+//    head 截断丢的恰是最近内容），容量钳在窗口×70%（token≈char 口径保守：中文
+//    ~1.5 字/token 实占 ~47%，代码更小）；窗口未知回退 140000（~200K×70%）。
+static QString CompactTailRecap(const QStringList& a_aLines, qint64 a_iWin)
+{
+    QString sAll;
+    for (const QString& s : a_aLines) {
+        if (!s.trimmed().isEmpty()) {
+            sAll += s + QChar::LineFeed;
+        }
+    }
+    if (sAll.isEmpty()) {
+        return QString();
+    }
+    const qint64 iCap = a_iWin > 0 ? a_iWin * 7 / 10 : 140000;
+    if (sAll.size() > iCap) {
+        sAll = sAll.right(static_cast<int>(iCap));
+    }
+    return sAll.trimmed();
+}
+
+// 超窗/兜底路径的摘要 prompt：内联截尾记录发往全新会话（原会话超窗，摘要请求
+//   在其上必再 400/被掐——v2.1.133 口径），让模型据此产出精炼总结。
+static QString CompactRecapPrompt(const QString& a_sRecap)
+{
+    return QStringLiteral(
+        "以下是与用户此前对话的文字记录（保留最近部分，更早内容已截断）。"
+        "请用约 300 token 精炼总结，用于在新会话中恢复上下文。只输出总结正文，"
+        "结构为：1) 用户意图与关键决定；2) 已查看/改动的文件；3) 待办与注意事项。"
+        "\n---\n%1\n---")
+        .arg(a_sRecap.isEmpty() ? QStringLiteral("(此前对话的文字记录不可用)") : a_sRecap);
 }
 
 void CTaskOrchestrator::OnAdhocFinished(const QString& a_sAsstId, bool a_bOk,
@@ -4421,17 +4502,18 @@ void CTaskOrchestrator::OnAdhocFinished(const QString& a_sAsstId, bool a_bOk,
                     QStringLiteral("⚠ 上下文超出模型窗口，自动压缩对话后重发原请求…"));
                 pS->eMode = CompactSummarize;
                 // 2026.09.09 v2.1.133 关键：摘要请求发往【全新会话】并内联对话记录
-                // （aTranscript 缓存，24k 字）——原会话已超窗，摘要请求在其上必再 400
-                // （v2.1.132 实害：01:53「未能生成摘要」即此）。暂存原 sid 供失败回退。
+                // （aTranscript 缓存，尾部窗口×70%）——原会话已超窗，摘要请求在其上
+                // 必再 400（v2.1.132 实害：01:53「未能生成摘要」即此）。暂存原 sid 供失败回退。
                 pS->sCompactBaseSid = pS->sSid;
                 pS->sSid.clear();
-                const QString sRecap = pS->aTranscript.isEmpty()
-                    ? QStringLiteral("(此前对话的文字记录不可用)")
-                    : pS->aTranscript.join(QChar::LineFeed).left(20000);
-                StartAdhocStage(*pS, QStringLiteral(
-                    "以下是与用户此前对话的文字记录（部分截断）。请用约 300 token 精炼总结，"
-                    "用于在新会话中恢复上下文。只输出总结正文，结构为：1) 用户意图与关键决定；"
-                    "2) 已查看/改动的文件；3) 待办与注意事项。\n---\n%1\n---").arg(sRecap));
+                // 2026-11-21 截尾口径统一：旧 20000 字 head 截断丢的恰是最近内容——
+                //   改保尾部、容量 = 窗口×70%（CompactTailRecap，同自动压缩超窗分路）。
+                const QString sRecap = CompactRecapPrompt(CompactTailRecap(
+                    pS->aTranscript,
+                    pS->pRunner != nullptr
+                        ? CClaudeRunner::ContextWindowForModel(pS->pRunner->LastModel())
+                        : 0));
+                StartAdhocStage(*pS, sRecap);
                 return;
             }
             // 2026.09.26 深度链内执行轮硬失败（上下文超限自愈已在前面 return）：同样进
@@ -4499,6 +4581,30 @@ void CTaskOrchestrator::OnAdhocFinished(const QString& a_sAsstId, bool a_bOk,
     case CompactSummarize: {
         pS->sSummary = a_sResult.trimmed();
         if (!a_bOk || pS->sSummary.isEmpty()) {
+            // 2026-11-21 截尾兜底（用户需求：压缩失败时直接以最近 10 条记录为新
+            //   上下文，其余丢弃）——摘要请求本身也是大载荷，中继/网关不稳时与原
+            //   会话同死（两步压缩全灭）；截尾重组是确定性文本、新会话小载荷必过。
+            //   文字记录缓存为空（无素材可用）才维持原「取消压缩」路径。
+            QStringList aTail;
+            for (int i = pS->aTranscript.size() - 1; i >= 0 && aTail.size() < 10; --i) {
+                if (!pS->aTranscript.at(i).trimmed().isEmpty()) {
+                    aTail.prepend(pS->aTranscript.at(i));
+                }
+            }
+            if (!aTail.isEmpty()) {
+                emit sigAdhocEvent(a_sAsstId, QStringLiteral("compact_start"),
+                    QStringLiteral("⚠ 摘要生成失败，改用截尾恢复：保留最近 %1 条对话记录，"
+                                   "更早内容丢弃")
+                        .arg(QString::number(aTail.size())));
+                pS->eMode = CompactReseed;
+                pS->sSid.clear();   // 重播种失败时由 CompactReseed 分支按 sCompactBaseSid/栈顶回退
+                StartAdhocStage(*pS, QStringLiteral(
+                    "以下是与用户此前对话的最近 %1 条记录（更早内容已丢弃），请视为你"
+                    "亲历的连续对话背景；后续围绕用户最新提问作答，**不要重复执行其中"
+                    "已完成的操作**。\n---\n%2\n---")
+                    .arg(QString::number(aTail.size()), aTail.join(QChar::LineFeed)));
+                return;
+            }
             emit sigAdhocEvent(a_sAsstId, QStringLiteral("compact_fail"),
                 QStringLiteral("✗ 未能生成摘要，已取消压缩"));
             // 2026.09.09 v2.1.133 超限自愈路径摘要在新会话做：失败回退暂存的原 sid
@@ -4593,6 +4699,25 @@ void CTaskOrchestrator::OnAdhocFinished(const QString& a_sAsstId, bool a_bOk,
             return;
         }
         pS->sDeepPlan = a_sResult.trimmed();
+        // 2026-11-11 确认类兜底（PixelPorter 实害）：规划提示词约定，用户请求若为
+        //   确认/告知型（问题已解决、无需行动）只输出 PLAN:NOP——识别后直接收链
+        //   （不进执行/验证轮），防止把一句确认话流完整条规划→执行→验证→回炉链
+        //   （44 分钟空转→「回炉无进展」）。入口规则（IsAdhocAckPrompt）漏判的
+        //   新型/长句确认消息由本出口兜住，成本仅一轮规划。
+        if (pS->sDeepPlan.startsWith(QStringLiteral("PLAN:NOP"))) {
+            QString sWhy = pS->sDeepPlan.mid(8).trimmed();
+            if (sWhy.startsWith(QLatin1Char(':'))) {
+                sWhy.remove(0, 1);
+            }
+            emit sigAdhocAssistantText(a_sAsstId, QStringLiteral(
+                "✔ 判定为确认/告知型消息，无需任何改动%1。此前事项已由你确认解决，"
+                "本轮未修改任何文件。")
+                .arg(sWhy.isEmpty() ? QString() : QStringLiteral("（%1）").arg(sWhy.left(200))));
+            emit sigAdhocEvent(a_sAsstId, QStringLiteral("deep_plan_nop"),
+                QStringLiteral("✔ 规划判定无需行动（确认类消息），专家链直接收尾"));
+            FinishAdhocSuccess(*pS, pS->sSid);
+            return;
+        }
         if (pS->sDeepPlan.size() > 6000) {
             pS->sDeepPlan = pS->sDeepPlan.left(6000);
         }
@@ -4693,10 +4818,16 @@ void CTaskOrchestrator::OnAdhocFinished(const QString& a_sAsstId, bool a_bOk,
                     emit sigAdhocAssistantText(a_sAsstId, sReport2.left(8000));
                 }
                 pS->aDeepMuted.clear();   // 报告已外显（含验证轮终答），不重复兑底
+                // 2026-11-11 死结护栏：置位待确认标志——裸「继续」被 SubmitAdhoc
+                //   拦下（防死循环泵），「仍然继续」/新指令才放行（见 SubmitAdhoc）。
+                ++pS->iDeepNoProgress;
+                pS->bDeepWaitUser = true;
                 emit sigAdhocEvent(a_sAsstId, QStringLiteral("deep_noprogress"),
                     QStringLiteral("⛔ 回炉无进展：上轮修复后工程文件零变更"
                                    "（疑似环境/需求死结），已终止自动回炉。"
-                                   "会话与改动已保留，可人工检查后发送修复指令"));
+                                   "该任务很可能需要你先完成手动操作（见上方验证报告）——"
+                                   "直接发「继续」将被拦下确认；确认程序化重试请发"
+                                   "「仍然继续」。会话与改动已保留"));
                 FinishAdhocFailure(*pS);
                 return;
             }
@@ -4819,10 +4950,16 @@ void CTaskOrchestrator::StartDeepPlan(SAdhocSession& a_S) {
     const QString sPrompt = QStringLiteral(
         "【专家模式·规划轮】请分析下面的用户请求并制定实施计划。本轮只输出计划文本，"
         "禁止修改任何文件（可用 Read/Grep/Glob 等只读工具探索工程）。\n"
+        "【无需行动出口】若用户请求只是确认/告知型消息（如「可以了」「问题解决了」"
+        "「我已取消XX模式」——表示问题已解决或无需任何代码改动），不要制定计划，"
+        "全文只输出一行：PLAN:NOP: <一句话原因>\n"
         "计划格式（Markdown，全文 ≤60 行）：\n"
         "## 目标\n（一两句话）\n"
         "## 需求清单\n（把用户请求逐条拆成编号需求：一条话可拆多条、不得遗漏，"
-        "尽量保留用户原话关键词，不改写成熱语；此清单供验证轮逐条对照用户请求，"
+        "尽量保留用户原话关键词，不改写成熱语；需求只能来自用户请求中明确表达的"
+        "事项——用户未要求的功能/加固/额外验证一律不得列入，不得以「确保稳定」"
+        "等理由自行增加验收标准（PixelPorter 实害：一句确认话被拆出 5 条自造需求，"
+        "验证轮因环境漂移无法达成而空转回炉）；此清单供验证轮逐条对照用户请求，"
         "是最终报告的第一段）\n1. …\n"
         "## 实施步骤\n1. …（每步写明要动的文件/位置，尽量具体可执行）\n"
         "## 验收标准\n1. …（编号尽量对应需求清单；每条必须客观可验证：可编译、"
@@ -4960,6 +5097,7 @@ void CTaskOrchestrator::DeepChainRestart(SAdhocSession& a_S, const QString& a_sW
     FinishAdhocFailure(a_S);
 }
 
+
 void CTaskOrchestrator::FinishAdhocSuccess(SAdhocSession& a_S, const QString& a_sFinalSid) {
     a_S.iHitLimitStreak = 0;   // 2026-10-09 本轮正常完成：触顶计数回落（下轮预算回基线）
     a_S.aDeepMuted.clear();      // 2026-10-30 深链静默缓存（PASS 路径已提前清，防御异常残留）
@@ -4991,8 +5129,60 @@ void CTaskOrchestrator::FinishAdhocSuccess(SAdhocSession& a_S, const QString& a_
     //   面板卡运行态被孤儿看门狗收割（self_heal），队列永不清空、此后每轮 done 重演
     //   （另机 348 实测同一提问连触 4 次）。改先交还输入栏，延迟 1.5s 等 runner 退净
     //   再投（同命名分支 10.12 口径；其间用户新起轮则入其队列由该轮正常排空）。
-    DeferredDrainPendingInjects(a_S);
+    // 2026-11-20 全后端百分比自动压缩（用户需求：原 75% 阈值仅 claude CLI --autocompact
+    //   内置生效）：非 claude 后端无原生自动压缩，只靠「超窗报错自愈」（v2.1.132，需
+    //   干净的 exceeds context 文案）兜底——但中继/网关对超大会话常直接掐流/500 而非
+    //   报超窗（11-20 pi 49 万 token 会话连败实录），自愈永远不触发。轮次成功收尾时
+    //   主动判定：fill ≥ [Adhoc] AutoCompactPct × 窗口 → 自动走压缩两步（fork 摘要→
+    //   重播种，与手动「立即压缩」同机制，全部非 claude 后端通用）。claude 除外
+    //   （CLI 原生 --autocompact 已按真实窗口处理，双触发会双重压缩）。每条提问限
+    //   一次（bAutoCompactDone 锁存，SubmitAdhoc 重置）；排队指令非空时让位本轮
+    //   （下轮成功再判）；压缩两步收尾（CompactReseed）统一排空队列。
+    bool bAutoCompact = false;
+    if (a_S.pRunner != nullptr && m_pPm != nullptr
+            && a_S.pRunner->BackendName() != QStringLiteral("claude")
+            && !a_S.sSid.isEmpty() && !a_S.bAutoCompactActive
+            && !a_S.bAutoCompactDone && a_S.aPendingInjects.isEmpty()
+            && a_S.pRunner->LastContextFill() > 0) {
+        const qint64 iWin = CClaudeRunner::ContextWindowForModel(a_S.pRunner->LastModel());
+        const qint64 iThreshold = iWin * m_pPm->LoadAutoCompactPct() / 100;
+        if (iThreshold > 0 && a_S.pRunner->LastContextFill() >= iThreshold) {
+            bAutoCompact = true;
+            a_S.bAutoCompactDone = true;
+        }
+    }
+    if (!bAutoCompact) {
+        DeferredDrainPendingInjects(a_S);
+    }
     emit sigAdhocFinished(a_S.sId);
+    if (bAutoCompact) {
+        a_S.eMode = CompactSummarize;
+        emit sigAdhocEvent(a_S.sId, QStringLiteral("compact_start"),
+            QStringLiteral("⏳ 上下文已达自动压缩阈值（%1 / 窗口 %2），正在自动压缩对话…")
+                .arg(QString::number(a_S.pRunner->LastContextFill()))
+                .arg(QString::number(
+                    CClaudeRunner::ContextWindowForModel(a_S.pRunner->LastModel()))));
+        // 2026-11-21 超窗分路（用户需求：压缩前先算是否已超模型窗口）——已超出时
+        //   摘要不能再经原会话（fork 也重发全量历史，超窗/中继掐流下必再死），改发
+        //   全新会话并内联截尾文字记录（保最近内容，容量 = 窗口×70%）；未超窗走
+        //   fork 摘要（模型自行咀嚼完整会话，摘要质量最好，不污染原 sid）。
+        //   sCompactBaseSid 暂存原 sid 供压缩链失败回退（同超限自愈口径）。
+        QString sSumPrompt;
+        if (a_S.pRunner->LastContextFill()
+                > CClaudeRunner::ContextWindowForModel(a_S.pRunner->LastModel())) {
+            a_S.sCompactBaseSid = a_S.sSid;
+            a_S.sSid.clear();
+            sSumPrompt = CompactRecapPrompt(CompactTailRecap(
+                a_S.aTranscript,
+                CClaudeRunner::ContextWindowForModel(a_S.pRunner->LastModel())));
+        } else {
+            sSumPrompt = QStringLiteral(
+                "请用约 300 token 精炼总结我们这次对话至今的内容，用于在新会话中恢复上下文。"
+                "只输出总结正文，结构为：1) 用户意图与关键决定；2) 已查看/改动的文件；"
+                "3) 待办与注意事项。");
+        }
+        StartAdhocStage(a_S, sSumPrompt);
+    }
 }
 
 void CTaskOrchestrator::FinishAdhocFailure(SAdhocSession& a_S) {
@@ -5083,6 +5273,40 @@ QString CTaskOrchestrator::ExtractDeepCriteria(const QString& a_sPlan) {
     return sBody.left(2000);
 }
 
+// —— 2026-11-11 死结护栏：「继续」类短指令分类（说明见头文件声明）——
+CTaskOrchestrator::EContinueKind CTaskOrchestrator::ClassifyContinuePrompt(const QString& a_sText) {
+    static const QStringList aForce = {
+        QStringLiteral("仍然继续"), QStringLiteral("强制继续"),
+        QStringLiteral("force continue"), QStringLiteral("forcecontinue"),
+    };
+    static const QStringList aBare = {
+        QStringLiteral("继续"), QStringLiteral("继续吧"), QStringLiteral("再继续"),
+        QStringLiteral("接着"), QStringLiteral("接着来"), QStringLiteral("接着做"),
+        QStringLiteral("continue"), QStringLiteral("go on"), QStringLiteral("go"),
+    };
+    QString s = a_sText.trimmed();
+    if (s.isEmpty() || s.length() > 16) {
+        return EContinueKind::None;   // 长句必是实质指令
+    }
+    // 剥常见标点与空白再整词比对（「继续。」「继续！」「continue,」同判）。
+    s.remove(QRegularExpression(QStringLiteral("[。!！?？.，,、;；:：~～\\s]+")));
+    if (s.isEmpty()) {
+        return EContinueKind::None;
+    }
+    const QString sLow = s.toLower();
+    for (const QString& sF : aForce) {
+        if (sLow == sF) {
+            return EContinueKind::Force;
+        }
+    }
+    for (const QString& sB : aBare) {
+        if (sLow == sB) {
+            return EContinueKind::Bare;
+        }
+    }
+    return EContinueKind::None;
+}
+
 bool CTaskOrchestrator::IsAdhocQueryPrompt(const QString& a_sText) {
     // 纯函数启发式（2026.10.02）：判定用户请求是否为查询/咨询类（不改码）。
     //   判据（须同时满足）：① 无改码动词（出现任一即视为改码请求，优先级最高
@@ -5131,6 +5355,86 @@ bool CTaskOrchestrator::IsAdhocQueryPrompt(const QString& a_sText) {
     for (const QString& sV : aQueryVerbs) {
         if (sT.contains(sV)) {
             return true;
+        }
+    }
+    return false;
+}
+
+bool CTaskOrchestrator::IsAdhocAckPrompt(const QString& a_sText) {
+    // 纯函数启发式（2026-11-11，PixelPorter 实害）：判定用户请求是否为确认/收尾
+    //   型消息（告知问题已解决、无需任何行动，如「我取消VMware的拉伸模式就
+    //   可以了」）。此前确认类落入 IsAdhocQueryPrompt 默认 false → 被专家深度链
+    //   当成新任务：规划 Agent 自造 5 条需求（含用户未要求的验收标准）→ 执行
+    //   31 次工具调用 → 验证按自造标准 FAIL（环境漂移下必然不达成）→ 回炉零
+    //   变更 →「回炉无进展」终止，44 分钟空转。判定（须同时满足）：
+    //   ① 句长 ≤ 40 字且无分句符号（确认句恒短且单句；复合句「可以了，再帮我
+    //      加个XX」必含后续请求，保守放行给深链/查询判定处理）；
+    //   ② 非查询类信号（先查 IsAdhocQueryPrompt：问号/查询动词 → false，走既有
+    //      查询直投路径）；无改码动词（与 IsAdhocQueryPrompt 同表同步维护）；
+    //   ③ 含确认信号词：强信号（没问题/可以了/搞定了…）命中即确认；弱信号
+    //      （解决/成功/完成/好了…）须全句无否定/失败词才确认（「还没解决」
+    //      ≠确认）。
+    const QString sT = a_sText.trimmed();
+    if (sT.isEmpty() || sT.length() > 40) {
+        return false;   // 长句必是实质指令/复合请求
+    }
+    if (sT.contains(QRegularExpression(
+            QStringLiteral("[，,；;。！!、]")))) {
+        return false;   // 分句复合句：确认词只覆盖部分分句，后段可能夹带新请求
+    }
+    if (IsAdhocQueryPrompt(sT)) {
+        return false;   // 查询类信号（问号/查询动词）→ 走既有查询直投路径
+    }
+    // 改码动词优先（与 IsAdhocQueryPrompt 的 aChangeVerbs 同表，混合句按改码处理）
+    static const QStringList aChangeVerbs = {
+        QStringLiteral("修改"), QStringLiteral("实现"), QStringLiteral("添加"),
+        QStringLiteral("增加"), QStringLiteral("新增"), QStringLiteral("创建"),
+        QStringLiteral("新建"), QStringLiteral("删除"), QStringLiteral("移除"),
+        QStringLiteral("重构"), QStringLiteral("修复"), QStringLiteral("编写"),
+        QStringLiteral("开发"), QStringLiteral("优化"),
+        QStringLiteral("安装"), QStringLiteral("升级"),
+        QStringLiteral("部署"), QStringLiteral("调整"), QStringLiteral("完善"),
+        QStringLiteral("搭建"), QStringLiteral("接入"), QStringLiteral("集成"),
+        QStringLiteral("迁移"), QStringLiteral("补充"), QStringLiteral("格式化"),
+        QStringLiteral("重命名"), QStringLiteral("生成"), QStringLiteral("写一"),
+        QStringLiteral("做一"), QStringLiteral("改一"), QStringLiteral("加一"),
+    };
+    for (const QString& sV : aChangeVerbs) {
+        if (sT.contains(sV)) {
+            return false;
+        }
+    }
+    // 强信号（命中即确认；整词含英文大小写无关）
+    static const QStringList aStrong = {
+        QStringLiteral("没问题"), QStringLiteral("可以了"), QStringLiteral("就可以了"),
+        QStringLiteral("就好了"), QStringLiteral("这样就行"), QStringLiteral("这样就可以"),
+        QStringLiteral("行了"), QStringLiteral("搞定了"), QStringLiteral("修好了"),
+        QStringLiteral("解决了"), QStringLiteral("已解决"), QStringLiteral("已修复"),
+        QStringLiteral("已处理"), QStringLiteral("处理好了"), QStringLiteral("正常了"),
+        QStringLiteral("恢复了"), QStringLiteral("能用了"), QStringLiteral("能跑了"),
+        QStringLiteral("跑通了"), QStringLiteral("好用了"), QStringLiteral("管用了"),
+        QStringLiteral("好使了"), QStringLiteral("不影响了"), QStringLiteral("一切正常"),
+        QStringLiteral("收到"), QStringLiteral("好的"), QStringLiteral("ok"),
+    };
+    const QString sLow = sT.toLower();
+    for (const QString& sM : aStrong) {
+        if (sLow.contains(sM)) {
+            return true;
+        }
+    }
+    // 弱信号（须全句无否定/失败词：还没解决/没成功/仍报错 ≠ 确认）
+    static const QStringList aWeak = {
+        QStringLiteral("解决"), QStringLiteral("成功"), QStringLiteral("完成"),
+        QStringLiteral("好了"), QStringLiteral("正常"), QStringLiteral("通过"),
+        QStringLiteral("生效"), QStringLiteral("符合预期"),
+    };
+    static const QRegularExpression reNeg(
+        QStringLiteral("没|未|不|别|勿|莫|非|尚|暂|还|仍|失败|报错|错误|异常|崩溃|无法"));
+    if (!reNeg.match(sT).hasMatch()) {
+        for (const QString& sM : aWeak) {
+            if (sT.contains(sM)) {
+                return true;
+            }
         }
     }
     return false;

@@ -93,6 +93,9 @@ private slots:
     // —— 10. 2026-11-06 交付报告跳转（专家链 PASS 报告带到眼前）——
     void deliveryReportJumpsIntoView();
 
+    // —— 11. 2026-11-10 贴底锚定（用户需求：输入提示词后滚动条已在最下则保持最下）——
+    void appendAtBottomSticks();
+
 private:
     static SBlockData mkTool(const QString& a_sTool, const QString& a_sIn,
                              const QString& a_sViewId = QString());
@@ -1118,6 +1121,66 @@ void TestChatModel::deliveryReportJumpsIntoView()
     const QRect rcVis = pView->viewport()->rect();
     QVERIFY(rc.top() < rcVis.height() && rc.bottom() > 0);   // 报告可见
     QVERIFY(pBar->value() > 0);                              // 确已滚动
+
+    pModel->deleteLater();
+    pView->deleteLater();
+}
+
+// 2026-11-10 贴底锚定（用户需求：输入提示词后，若滚动条已在最下则保持最下，
+// 立刻看到刚输入的提示词）：锁定三层行为——①精确贴底时追加用户块仍贴底；
+// ②容差内漂移（max-20，旧 4px 容差会误判离底）追加后归位；③已上翻不抢滚动。
+void TestChatModel::appendAtBottomSticks()
+{
+    CStreamPresenter st;
+    auto* pModel = new CChatModel;
+    auto* pView = new CChatListView;
+    pView->resize(600, 300);
+    pView->SetModel(pModel);
+    st.Bind(pModel, pView);
+    QList<SBlockData> aBlocks;
+    for (int i = 0; i < 30; ++i) {
+        aBlocks.append(mkAssistant(QStringLiteral("过程段 #%1：占位文本占位文本占位占位").arg(i)));
+    }
+    st.SetBlocks(aBlocks);
+    st.Rebuild();
+    qApp->processEvents();
+
+    QScrollBar* pBar = pView->verticalScrollBar();
+    QVERIFY(pBar->maximum() > 0);   // 内容已撑出滚动条
+
+    // ① 精确贴底：追加用户块 → 视图仍贴底（新块可见）
+    pView->ScrollToBottom();
+    qApp->processEvents();
+    QVERIFY(pView->AtBottom());
+    SBlockData stUser;
+    stUser.eKind = CMessageBlock::Event;
+    stUser.sEventKind = QStringLiteral("user");
+    stUser.sText = QStringLiteral("[11:00:00] 贴底测试提示词Alpha");
+    st.Append(stUser);
+    qApp->processEvents();
+    QCOMPARE(pBar->value(), pBar->maximum());   // 追加后仍在最下
+    QVERIFY(pView->AtBottom());                 // 粘滞未被摘除
+
+    // ② 容差内漂移（max-20 < 24px 容差；旧 ±4px 判定会把此态误判为离底）
+    //    → 下一条提示词追加后仍归位到最下（本用例锁死的回归点）
+    pBar->setValue(pBar->maximum() - 20);
+    qApp->processEvents();
+    QVERIFY(pView->AtBottom());                 // 24px 容差内视为贴底
+    stUser.sText = QStringLiteral("[11:00:05] 贴底测试提示词Beta");
+    st.Append(stUser);
+    qApp->processEvents();
+    QCOMPARE(pBar->value(), pBar->maximum());   // 归位最下：提示词立刻可见
+
+    // ③ 已上翻：追加不抢滚动（用户在回看历史）
+    pBar->setValue(pBar->maximum() / 2);
+    qApp->processEvents();
+    QVERIFY(!pView->AtBottom());
+    const int iMid = pBar->value();
+    stUser.sText = QStringLiteral("[11:00:10] 贴底测试提示词Gamma");
+    st.Append(stUser);
+    qApp->processEvents();
+    QCOMPARE(pBar->value(), iMid);              // 位置不动
+    QVERIFY(!pView->AtBottom());
 
     pModel->deleteLater();
     pView->deleteLater();

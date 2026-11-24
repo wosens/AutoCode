@@ -40,6 +40,9 @@ struct SDshModelEntry {
     QString sModelId;   // 模型 id / 名称
     qint64  iCtx    = 200000;   // 上下文窗口（token）
     int     iMaxTok = 32768;    // 单次最大输出
+    // 2026-11-13 该模型的 LLM 请求是否经代理发送（[Agent] ProxyMode/Host/Port
+    //   定义的代理；缺省 false=直连）。旧档无 M<i>Px 键 → false，行为不变。
+    bool    bUseProxy = false;
 };
 
 // 2026.09.10 公共模型配置（用户需求：切换后端不用重配模型）——四后端（DSH/Pi/

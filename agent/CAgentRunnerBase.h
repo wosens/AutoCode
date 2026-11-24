@@ -4,6 +4,7 @@
 #include <QString>
 #include <QStringList>
 #include <QProcessEnvironment>
+#include <QNetworkProxy>
 #include "core/CModelEntry.h"   // 2026-10-07 对话级模型覆盖槽（SDshModelEntry）
 
 // Agent 后端 runner 抽象基类（2026.08.18 多后端支持：Claude Code / DeepSeekHarness）。
@@ -154,6 +155,24 @@ public:
     //   即刻命中新装命令，无需重启 AutoCode（同 install_env.bat :RefreshPath 口径）。
     //   30 秒 TTL 缓存注册表读取；注册表读取失败时安全回退纯 systemEnvironment()。
     static QProcessEnvironment MergedPathEnvironment();
+
+    // —— 2026-11-13 LLM 代理（设置页 Agent 组「代理设置」）——
+    // 全局代理定义（Mode/Host/Port）经 SetLlmProxyConfig 由 CMainWindow 应用（启动/
+    //   热重载/设置保存/任务档重应用四路同源）；模型条目勾「使用代理」时 Runner 在
+    //   StartStage 烘焙进子进程 env。a_iMode：0=不启动、1=系统代理、2=自定义。
+    static void SetLlmProxyConfig(int a_iMode, const QString& a_sHost, int a_iPort);
+    // 解析生效代理 URL（"http://host:port"；空=不走代理）：模型未勾/全局 mode=0/
+    //   自定义参数非法/系统代理不可得 → 空。系统代理经 QNetworkProxyFactory 解析
+    //   （30s TTL 缓存）。
+    static QString ResolveLlmProxyUrl(bool a_bModelUseProxy);
+    // 把代理注入子进程环境（HTTP_PROXY/HTTPS_PROXY 大小写双份 + NO_PROXY 免回环 +
+    //   NODE_USE_ENV_PROXY=1）：pi 自带 undici EnvHttpProxyAgent 直接认 env；claude
+    //   官方支持 HTTPS_PROXY；DSH（原生 fetch）靠 NODE_USE_ENV_PROXY（Node≥24）;
+    //   hermes（python requests/httpx）认 env。a_sUrl 空 = 清注入不动环境。
+    static void InjectLlmProxyEnv(QProcessEnvironment& a_oEnv, const QString& a_sProxyUrl);
+    // 解析"http://host:port"为 QNetworkProxy（HttpProxy 隧道型；失败返回 NoProxy）——
+    //   CCodexProxy 上游槽用（QTcpSocket 经 HTTP CONNECT 隧道连网关）。
+    static QNetworkProxy ProxyFromUrl(const QString& a_sProxyUrl);
 
     // Git Bash 安装根探测（2026-11-03 bash WSL 存根根治，配套 MergedPathEnvironment
     //   的 PATH 前置；说明见 .cpp 实现）。返回形如 "C:/Program Files/Git" 的安装

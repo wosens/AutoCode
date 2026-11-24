@@ -204,10 +204,7 @@ private:
     // 2026-11-07 编辑→查找/替换主体：弹 CFindReplaceDialog（a_bReplace 定初始单选）
     //   → 解析根/排除清单 → 执行面板弹「查找结果」页开搜。
     void OpenFindReplaceDialog(bool a_bReplace);
-    // 查找根解析：0=工程根+关联根（explorer.json roots 去重）；1=仅工程根；
-    //   2=仅任务/助手日志（m_aRoots 留空，见 CollectLogRoots）。
-    QStringList CollectSearchRoots(int a_iScope) const;
-    // 2026-11-07 日志根解析：各搜索根（口径同 CollectSearchRoots(0)）下存在
+    // 2026-11-07 日志根解析：各搜索根（口径同 CProjectManager::SearchRootsFor(…,0)）下存在
     //   的 .autodev 目录——「全部」与「任务和助手日志」两档的日志通道根。
     QStringList CollectLogRoots() const;
     void SetStatus(const QString& a_sText);

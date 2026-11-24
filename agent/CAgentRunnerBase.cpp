@@ -12,6 +12,9 @@
 #include <QProcess>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QNetworkProxy>
+#include <QNetworkProxyFactory>
+#include <QUrl>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -149,6 +152,97 @@ QProcessEnvironment CAgentRunnerBase::MergedPathEnvironment() {
     // 非 Windows：无注册表 PATH 语义，直接继承（保持行为一致）。
 #endif
     return oEnv;
+}
+
+// —— 2026-11-13 LLM 代理解析/注入（说明见头文件声明）——
+namespace {
+struct SLlmProxyCfg {
+    int iMode = 0;        // 0=不启动 1=系统代理 2=自定义（未应用时恒 0=直连，测试/旧链路零影响）
+    QString sHost;
+    int iPort = 0;
+};
+SLlmProxyCfg& LlmProxyCfg() {
+    static SLlmProxyCfg s;
+    return s;
+}
+// 系统代理解析结论缓存（WinINET 注册表读不算贵但每轮 StartStage 不必重复；30s TTL
+//   与 PATH 合并口径一致——系统代理切换后 ≤30s 生效）。
+QString s_sSysProxyUrl;
+qint64 s_llSysProxyMs = -1;   // -1=从未解析（首拍即查）
+}   // namespace
+
+void CAgentRunnerBase::SetLlmProxyConfig(int a_iMode, const QString& a_sHost, int a_iPort) {
+    SLlmProxyCfg& st = LlmProxyCfg();
+    st.iMode = (a_iMode >= 0 && a_iMode <= 2) ? a_iMode : 0;
+    st.sHost = a_sHost.trimmed();
+    st.iPort = (a_iPort >= 1 && a_iPort <= 65535) ? a_iPort : 0;
+}
+
+QString CAgentRunnerBase::ResolveLlmProxyUrl(bool a_bModelUseProxy) {
+    if (!a_bModelUseProxy) {
+        return QString();
+    }
+    const SLlmProxyCfg& st = LlmProxyCfg();
+    if (st.iMode == 0) {
+        return QString();   // 全局「不启动代理」：勾了也没有可用代理 → 直连
+    }
+    if (st.iMode == 2) {
+        if (st.sHost.isEmpty() || st.iPort <= 0) {
+            return QString();   // 自定义参数残缺 → 直连（设置页有校验，此处兜底）
+        }
+        return QStringLiteral("http://%1:%2").arg(st.sHost, QString::number(st.iPort));
+    }
+    // mode 1：系统代理（QNetworkProxyFactory 读 WinINET Internet Settings；与
+    //   QTcpSocket 默认遵从的星同一源）。取首个 Http 型有效项；PAC/无代理 → 空。
+    const qint64 llNow = QDateTime::currentMSecsSinceEpoch();
+    if (s_llSysProxyMs >= 0 && llNow - s_llSysProxyMs < 30000 && !s_sSysProxyUrl.isEmpty()) {
+        return s_sSysProxyUrl;
+    }
+    QString sUrl;
+    const QList<QNetworkProxy> aProxies = QNetworkProxyFactory::systemProxyForQuery(
+        QNetworkProxyQuery(QUrl(QStringLiteral("https://llm-proxy.autocode.local"))));
+    for (const QNetworkProxy& pr : aProxies) {
+        if ((pr.type() == QNetworkProxy::HttpProxy
+                || pr.type() == QNetworkProxy::HttpCachingProxy)
+            && !pr.hostName().isEmpty() && pr.port() > 0) {
+            sUrl = QStringLiteral("http://%1:%2")
+                       .arg(pr.hostName(), QString::number(pr.port()));
+            break;
+        }
+    }
+    if (!sUrl.isEmpty()) {
+        s_sSysProxyUrl = sUrl;
+        s_llSysProxyMs = llNow;
+    }
+    return sUrl;
+}
+
+void CAgentRunnerBase::InjectLlmProxyEnv(QProcessEnvironment& a_oEnv,
+                                         const QString& a_sProxyUrl) {
+    const QString sUrl = a_sProxyUrl.trimmed();
+    if (sUrl.isEmpty()) {
+        return;
+    }
+    a_oEnv.insert(QStringLiteral("HTTP_PROXY"), sUrl);
+    a_oEnv.insert(QStringLiteral("HTTPS_PROXY"), sUrl);
+    a_oEnv.insert(QStringLiteral("http_proxy"), sUrl);
+    a_oEnv.insert(QStringLiteral("https_proxy"), sUrl);
+    // 回环免代理：codex 经 CCodexProxy 的本地链路、子进程的 localhost 调用不经代理。
+    a_oEnv.insert(QStringLiteral("NO_PROXY"),
+                  QStringLiteral("localhost,127.0.0.1,::1"));
+    a_oEnv.insert(QStringLiteral("no_proxy"),
+                  QStringLiteral("localhost,127.0.0.1,::1"));
+    // Node≥24 的原生 fetch/http 认 env 代理的总开关（pi 自装 undici
+    //   EnvHttpProxyAgent 无需它；DSH 用原生 fetch 必须它；旧 Node 忽略无害）。
+    a_oEnv.insert(QStringLiteral("NODE_USE_ENV_PROXY"), QStringLiteral("1"));
+}
+
+QNetworkProxy CAgentRunnerBase::ProxyFromUrl(const QString& a_sProxyUrl) {
+    const QUrl url(a_sProxyUrl.trimmed());
+    if (!url.isValid() || url.host().isEmpty() || url.port() <= 0) {
+        return QNetworkProxy(QNetworkProxy::NoProxy);
+    }
+    return QNetworkProxy(QNetworkProxy::HttpProxy, url.host(), quint16(url.port()));
 }
 
 // —— Git Bash 安装根探测（2026-11-03 bash WSL 存根根治，说明见头文件声明）——

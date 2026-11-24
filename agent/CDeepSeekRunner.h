@@ -244,6 +244,7 @@ public:
         QString sModelId;   // 模型 id（initialize 的 model）
         qint64 iCtx         = 200000;   // 上下文窗口（token）
         int    iMaxTok      = 32768;    // 单次最大输出
+        bool   bUseProxy    = false;    // 2026-11-13 条目级代理开关（SDshModelEntry 透传）
     };
     static void SetCustomModels(const QVector<SCustomModel>& a_aModels, int a_iActive);
     static bool CustomActiveValid();   // 激活条目有效（表非空且下标合法）

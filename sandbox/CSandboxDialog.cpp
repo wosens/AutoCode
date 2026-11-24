@@ -30,10 +30,15 @@ CSandboxDialog::CSandboxDialog(CSandboxManager* a_pMgr, QWidget* a_pParent)
     pLay->addWidget(m_pLblStatus);
 
     m_pTable = new QTableWidget(this);
-    m_pTable->setColumnCount(6);
+    // 2026-11-20 列改造：进程列改显 exe 全路径（同名多实例靠路径区分，实测
+    //   MPlatform_QT.exe 三副本并存仅路径不同）、新增「来源」列（凭何收纳）；
+    //   中段省略保两头（盘符+文件名可见）；收纳时间补日期（跨天不歧义）。
+    m_pTable->setColumnCount(7);
     m_pTable->setHorizontalHeaderLabels({
-        QStringLiteral("窗口标题"), QStringLiteral("进程"), QStringLiteral("PID"),
-        QStringLiteral("尺寸"), QStringLiteral("收纳时间"), QStringLiteral("录像") });
+        QStringLiteral("窗口标题"), QStringLiteral("进程"), QStringLiteral("来源"),
+        QStringLiteral("PID"), QStringLiteral("尺寸"), QStringLiteral("收纳时间"),
+        QStringLiteral("录像") });
+    m_pTable->setTextElideMode(Qt::ElideMiddle);
     m_pTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_pTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_pTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -87,15 +92,20 @@ void CSandboxDialog::RefreshTable() {
         GetWindowRect(st.h, &rc);
         const QStringList aVals = {
             st.sTitle.isEmpty() ? QStringLiteral("(无标题)") : st.sTitle,
-            QFileInfo(st.sExe).fileName(),
+            QDir::toNativeSeparators(st.sExe),
+            CSandboxManager::GhostReasonText(st.eReason),
             QString::number(st.dwPid),
             QStringLiteral("%1x%2").arg(rc.right - rc.left).arg(rc.bottom - rc.top),
-            QDateTime::fromMSecsSinceEpoch(st.iGhostAtMs).toString(QStringLiteral("HH:mm:ss")),
+            QDateTime::fromMSecsSinceEpoch(st.iGhostAtMs)
+                .toString(QStringLiteral("MM-dd HH:mm:ss")),
             st.bRecording ? QStringLiteral("● 录制中") : QStringLiteral("—")
         };
         for (int c = 0; c < aVals.size(); ++c) {
             auto* pItem = new QTableWidgetItem(aVals.at(c));
-            if (c == 1 || c == 2 || c == 3 || c == 4) {
+            if (c == 1) {
+                pItem->setToolTip(QDir::toNativeSeparators(st.sExe));   // 全路径悬停完整可拷
+            }
+            if (c >= 2) {
                 pItem->setTextAlignment(Qt::AlignCenter);
             }
             pItem->setData(Qt::UserRole,

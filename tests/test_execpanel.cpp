@@ -43,6 +43,7 @@
 #include "core/CTaskInfo.h"   // 2026.09.05 v2.0.120 asstBusyIndicator：构造任务刷底部指示器
 #include "ui/CFilePreviewWidget.h"
 #include "ui/CCodeSyntaxView.h"   // 2026-11-07 语法页定位回归（Scintilla 子窗选区验证）
+#include <QVBoxLayout>            // 2026-11-12 原生化回归：祖先链 alien 断言用
 #include "ui/CFindResultsPage.h"   // 2026-11-07 查找结果页（编辑→查找/替换）
 #include "ui/CFindReplaceDialog.h" // 2026-11-07 查找/替换共用对话框
 #include <QRadioButton>
@@ -113,6 +114,10 @@ private slots:
     // 2026-10-31 源码语法渲染页（CodeStyle 模块动态加载）：.cpp 后缀走语法页
     //   （模块在位时；缺 DLL 自动回退纯文本不崩）；查找/GotoLine 在两种页态下均可用。
     void filePreviewCodeSyntax();
+    // 2026-11-12 主窗拖动/缩放全废回归（v6.0.516 实害）：CCodeSyntaxView 构造期
+    //   winId() 不得把祖先链原生化（WA_NativeWindow 扩散）——原生化后主窗
+    //   nativeEvent 的 WM_NCHITTEST 收不到鼠标，标题栏拖动与边缘缩放全失灵。
+    void codeSyntaxViewKeepsAncestorsAlien();
     // 2026-11-07 查找结果页全链（编辑→查找/替换）：搜索填表（行:列/相对路径）→
     //   点击行开预览定位选中 → 替换/替换全部写盘保持行尾 + 表内出列 + 预览刷新。
     void findResultsFlow();
@@ -890,6 +895,42 @@ void TestExecPanel::filePreviewCodeSyntax() {
     }
 }
 
+// 2026-11-12 主窗拖动/缩放全废回归（v6.0.516 实害）：CCodeSyntaxView 构造期
+//   winId() 的 Qt 规约会把本 Widget 及整条祖先链全部原生化（无
+//   WA_DontCreateNativeAncestors 时）——原生子窗覆盖主窗客户区后，物理点击恒落
+//   最内层原生子上（HTCLIENT），顶层 nativeEvent 的 WM_NCHITTEST 收不到 →
+//   frameless 标题栏拖动与边缘缩放全失灵（WindowFromPoint 直探实证：MPlatform_QT
+//   实例预览页开过代码文件后，标题栏点命中的是覆盖全窗的 WS_CHILD 原生子窗）。
+//   本用例锁死：构造真实 CCodeSyntaxView（SDK 在位时才调 winId）后，祖先链必须
+//   保持 alien（无 WA_NativeWindow 属性）；SDK 缺席（EnsureSdk 假，未走 winId 路径）
+//   则跳过——该环境本就不触发。
+void TestExecPanel::codeSyntaxViewKeepsAncestorsAlien() {
+#ifdef Q_OS_WIN
+    QWidget wTop;
+    wTop.setObjectName(QStringLiteral("csvTop"));
+    QWidget wMid(&wTop);
+    wMid.setObjectName(QStringLiteral("csvMid"));
+    QVBoxLayout* pLay = new QVBoxLayout(&wMid);
+    pLay->setContentsMargins(0, 0, 0, 0);
+    CCodeSyntaxView* pView = new CCodeSyntaxView(&wMid);
+    pLay->addWidget(pView);
+    wTop.resize(400, 300);
+    if (!pView->testAttribute(Qt::WA_NativeWindow)) {
+        // EnsureSdk 未命中（CodeView.dll 不在测试 exe 旁）——构造期没走 winId()，
+        // 本用例针对的原生化路径未发生，跳过（非缺陷）。
+        QSKIP("CodeView.dll 未随测试部署，构造未走 winId 路径");
+    }
+    // 修复口径：仅本 Widget 落原生，祖先链必须仍为 alien。
+    QVERIFY2(!wTop.testAttribute(Qt::WA_NativeWindow),
+             "顶层祖先被原生化（回退：标题栏拖动/边缘缩放将全废）");
+    QVERIFY2(!wMid.testAttribute(Qt::WA_NativeWindow),
+             "中间祖先被原生化（回退：标题栏拖动/边缘缩放将全废）");
+    // 已有视图存活时 CvcCreate 可能拿不到名额（POC 单实例）——winId 已在参数
+    //   求值时执行，本用例验证的就是它，不依赖 CvcCreate 成败。
+    delete pView;
+#endif
+}
+
 // 2026-11-07 查找结果页全链：搜索填表 → 点击行开预览定位 → 替换/替换全部。
 void TestExecPanel::findResultsFlow() {
     const QString sRoot = MakeTempDir();
@@ -1115,10 +1156,13 @@ void TestExecPanel::findReplaceDialogModes() {
             }
         }
         QVERIFY(pCmbScope != nullptr);
-        QCOMPARE(pCmbScope->count(), 3);
+        QCOMPARE(pCmbScope->count(), 4);
         QCOMPARE(pCmbScope->itemText(0), QStringLiteral("全部（含关联项目）"));
         QCOMPARE(pCmbScope->itemText(1), QStringLiteral("本项目"));
         QCOMPARE(pCmbScope->itemText(2), QStringLiteral("任务和助手日志"));
+        // 2026-11-07（同日四改）追加「关联项目」=3（尾部追加不动 0/1/2，
+        //   旧档持久化 Scope 值语义零漂移）。
+        QCOMPARE(pCmbScope->itemText(3), QStringLiteral("关联项目"));
         // 历史下拉：传入历史条目按序入列（MRU 在前），可编辑。
         QVERIFY(pCmbFind != nullptr);
         QVERIFY(pCmbFind->isEditable());
@@ -1126,9 +1170,9 @@ void TestExecPanel::findReplaceDialogModes() {
         QCOMPARE(pCmbFind->itemText(0), QStringLiteral("needle"));
         QCOMPARE(pCmbFind->itemText(1), QStringLiteral("查找"));
         QCOMPARE(dlg.FindText(), QStringLiteral("needle"));   // 最近一次预填
-        // 界面态注入（需求 2）：范围 2 + 三复选全开。
-        dlg.SetUiState(2, true, true, true);
-        QCOMPARE(dlg.Scope(), 2);
+        // 界面态注入（需求 2）：范围 3（关联项目）+ 三复选全开。
+        dlg.SetUiState(3, true, true, true);
+        QCOMPARE(dlg.Scope(), 3);
         QVERIFY(dlg.CaseSensitive() && dlg.WholeWord() && dlg.UseRegex());
     }
     // ② 替换入口：初选「在文件中替换」，替换行可见。

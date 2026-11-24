@@ -157,6 +157,12 @@ void CMessageView::PrependBlocks(const QList<CMessageBlock*>& a_aBlocks) {
     QTimer::singleShot(500, this, fnAnchor);
 }
 
+// 2026-11-10 贴底判定（容差 24 与 slotScrolled 同口径；供流呈现器 Append 前快照）。
+bool CMessageView::AtBottom() const {
+    const QScrollBar* pBar = verticalScrollBar();
+    return pBar->maximum() - pBar->value() <= 24;
+}
+
 void CMessageView::ScrollToBottom() {
     // FR-4（重建路径修复）：先强制同步布局使 verticalScrollBar()->maximum() 反映新内容，
     // 再立即 setValue 滚到底，最后保留一次 singleShot(0) 兜底吸收极少数排队 layout。

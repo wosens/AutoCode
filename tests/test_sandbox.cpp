@@ -34,10 +34,12 @@
 #include <QDir>            // 2026-10-16 断链兜底实测：cmd start 参数原生分隔符
 #include <QThread>          // 2026-10-26 出生登记回归：child-host 延迟显窗（先链断后弹窗）
 #include <QTimer>          // 2026-10-30 child-host 自愈监护：轮询同镜像宿主存活
+#include <QJsonObject>     // 2026-11-19 父归因闸回归：agent_active 置位参数
 #include <functional>
 #include <windows.h>
 #include <tlhelp32.h>   // 2026-10-09 场景 F：找 explorer pid 伪活实例（需 windows.h 后置）
 #include <shobjidl_core.h>   // 2026-10-16 MakeShortcut：IShellLinkW 建 .lnk（windows.h 后置）
+#include "core/CCrashDump.h"
 
 #include "sandbox/CSandboxCore.h"
 #include "sandbox/SandboxCli.h"   // ParseCli/VkOfName（2026-11-01 自 Core 拆出）
@@ -222,6 +224,70 @@ struct SKillGuard {
     }
 };
 
+// 2026-11-19 Agent 活跃闸复位护栏：g_bSbxAgentActive 是 DLL 全局静态，
+//   QVERIFY 失败提前返回会泄漏「置位」状态污染后续用例——析构强制复位。
+struct SAgentActiveReset {
+    CSandboxManager* m_pMgr = nullptr;
+    ~SAgentActiveReset() {
+        if (m_pMgr != nullptr) {
+            QString s;
+            QJsonObject o;
+            o.insert(QStringLiteral("on"), false);
+            m_pMgr->Execute(QStringLiteral("agent_active"), o, s);
+        }
+    }
+};
+
+// 2026-11-19 断链兑底父归因闸回归夹具：构造「可归因断链」链——
+//   self → A(伪 runner，起 B 后 ping 逗留 ~3s) → B(中间 shell，ping 逗留
+//   ~1s 被 250ms 出生扫描确定性入册，随后 start 被测即退→转入过期册) →
+//   host(延迟 3.5s 显窗)。生产同构（Compositer 链）：Agent 经中间 shell
+//   启动被测、shell 执行完即退——④父归因闸应放行。
+//   host 从出生到 B 退出 < 一个扫描周期 → 大概率不入册（兑底路径触发前提）；
+//   偶被扫描入册则由出生登记路径收纳——断言按「已收纳」口径，两路皆可。
+bool SpawnAttributedOrphanChain(const QString& a_sDir, const QString& a_sHostExe) {
+    const QString sBatB = QDir(a_sDir).filePath(QStringLiteral("sbx_mid_b.bat"));
+    const QString sBatA = QDir(a_sDir).filePath(QStringLiteral("sbx_runner_a.bat"));
+    {
+        QFile oF(sBatB);
+        if (!oF.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return false;
+        }
+        oF.write(QStringLiteral("@echo off\r\n"
+                                "ping -n 2 127.0.0.1 >nul\r\n"
+                                "start \"\" /min \"%1\" --sandbox-child-host-wait 3500\r\n")
+                     .arg(QDir::toNativeSeparators(a_sHostExe))
+                     .toUtf8());
+    }
+    {
+        QFile oF(sBatA);
+        if (!oF.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return false;
+        }
+        oF.write(QStringLiteral("@echo off\r\n"
+                                "start \"\" /min \"%1\"\r\n"
+                                "ping -n 4 127.0.0.1 >nul\r\n")
+                     .arg(QDir::toNativeSeparators(sBatB))
+                     .toUtf8());
+    }
+    return QProcess::startDetached(QStringLiteral("cmd.exe"),
+        { QStringLiteral("/c"), QDir::toNativeSeparators(sBatA) });
+}
+
+// 2026-11-19 非 %TEMP% 临时工程根（父归因闸判别用）：QTemporaryDir 在 %TEMP%
+//   下——会被本管理器 IsTempArtifactPid（⓪开后无④闸）与并行实例的 %TEMP% 兑底
+//   抢先命中，判别不了 IsProjectTestPid 的④。改落测试 exe 同级 ~sbxcase-<pid>
+//   目录：不在 %TEMP%（temp 兑底①不命中）、不在任何并行实例的工程根内
+//   （工程兑底①不命中）——只有本管理器（已 SetProjectRoot）能命中①。
+QString MakeScratchRoot() {
+    static int iSeq = 0;   // 同轮多用例防撞（QSKIP/异常退出残留不阻塞下用例）
+    const QString s = QCoreApplication::applicationDirPath()
+        + QStringLiteral("/~sbxcase-%1-%2")
+              .arg(QCoreApplication::applicationPid()).arg(++iSeq);
+    QDir().mkpath(s);
+    return s;
+}
+
 } // namespace
 
 class TestSandbox : public QObject {
@@ -364,6 +430,8 @@ private slots:
         const QString sLnk = oDir.path() + QStringLiteral("/probe.lnk");
         QVERIFY(MakeShortcut(sExe, QStringLiteral("--sandbox-child-host"), sLnk));
         CSandboxManager stMgr;
+        SAgentActiveReset stAgentGuard;           // 2026-11-19 ⓪置位隔离：agent
+        stAgentGuard.m_pMgr = &stMgr;             //   活跃时③父活闸才是唯一拒因
         CSandboxManager::SSbxCfg stCfg;
         stCfg.bEnable = true;
         stCfg.bAutoGhost = true;
@@ -371,6 +439,12 @@ private slots:
         stMgr.SetConfig(stCfg);
         stMgr.SetProjectRoot(oDir.path());
         stMgr.Start();
+        {
+            QString sOut;
+            QJsonObject oOn;
+            oOn.insert(QStringLiteral("on"), true);
+            QVERIFY(stMgr.Execute(QStringLiteral("agent_active"), oOn, sOut));
+        }
 
         QVERIFY(QProcess::startDetached(QStringLiteral("explorer.exe"),
                                { QDir::toNativeSeparators(sLnk) }));
@@ -385,6 +459,8 @@ private slots:
         QVERIFY(hChild != nullptr);
         DWORD dwPid = 0;
         GetWindowThreadProcessId(hChild, &dwPid);
+        SKillGuard stKill;
+        stKill.m_pPid = &dwPid;
 
         stMgr.ConsiderWindow(hChild);             // 钩子同口径（非终判，留宽限复判）
         QTest::qWait(2500);                       // 覆盖宽限期（若误兜底此处会收走）
@@ -395,34 +471,44 @@ private slots:
         KillPidTree(dwPid);
     }
 
-    // 2026-10-16 断链兜底收紧实测②（Agent 通道回归）：cmd start 中间人秒退断链
-    //   （父已死）+ exe 在工程根内 + 新建 → 兜底收纳照常生效（修复不回归）。
+    // 2026-10-16 断链兑底实测②（Agent 通道回归，五重闸改版前的旧形态）。
+    // 2026-11-19 五重闸改版（⓪Agent 活跃 + ④父归因，用户实害：从终端启动工程内
+    //   exe 用毕关终端被批量幽灵化）：正向回归——Agent 经中间 shell 启动被测、
+    //   shell 执行完即退的合法链路照常收纳。链形：self → A(伪 runner) →
+    //   B(中间 shell，出生登记入册→退出转过期册) → host(断链+延迟显窗)。
+    //   五重闸全过：⓪置位 ① exe 在工程根 ② 新建 ③ 父死 ④ 父=B 在过期册。
+    //   工程根用非 %TEMP% 临时目录（MakeScratchRoot）：防本管理器
+    //   IsTempArtifactPid（⓪开后无④闸）与并行实例的 %TEMP%/工程根兑底抢先命中
+    //   ——只有本管理器的出生登记/④兑底两路能收，断言环境免疫。
     void ProjectFallbackOrphanChainGhosted() {
         if (QGuiApplication::platformName() != QLatin1String("windows")) {
             QSKIP("需要真实 Win32 窗口（windows 平台）");
         }
-        const QString sExe = QCoreApplication::applicationFilePath();
+        const QString sRoot = MakeScratchRoot();
+        QVERIFY(DeploySelfHost(sRoot));
+        const QString sExe = sRoot + QStringLiteral("/")
+                             + QFileInfo(QCoreApplication::applicationFilePath()).fileName();
         CSandboxManager stMgr;
+        SAgentActiveReset stAgentGuard;
+        stAgentGuard.m_pMgr = &stMgr;
         CSandboxManager::SSbxCfg stCfg;
         stCfg.bEnable = true;
         stCfg.bAutoGhost = true;
         stCfg.bRecord = false;
         stMgr.SetConfig(stCfg);
-        stMgr.SetProjectRoot(QCoreApplication::applicationDirPath());
+        stMgr.SetProjectRoot(sRoot);
         stMgr.Start();
+        {
+            QString sOut;
+            QJsonObject oOn;
+            oOn.insert(QStringLiteral("on"), true);
+            QVERIFY(stMgr.Execute(QStringLiteral("agent_active"), oOn, sOut));
+        }
 
-        QProcess stMid;                        // 中间人：执行完即退 → 被测进程父死断链
-        stMid.setProgram(QStringLiteral("cmd.exe"));
-        // 2026-10-30 start 加 /min：start 每次为新控制台程序开新窗口，回归期间
-        //   在用户桌面反复闪弹 cmd（用户实害）；/min 保持断链语义只留任务栏微闪。
-        stMid.setArguments({ QStringLiteral("/c"), QStringLiteral("start"),
-                             QStringLiteral("/min"), QString(),
-                             QDir::toNativeSeparators(sExe),
-                             QStringLiteral("--sandbox-child-host") });
-        stMid.start();
-        QVERIFY(stMid.waitForFinished(8000));  // cmd start 立即返回退出
+        QVERIFY(SpawnAttributedOrphanChain(sRoot, sExe));
+
         HWND hChild = nullptr;
-        QVERIFY(WaitCond(12000, [&]() {
+        QVERIFY(WaitCond(15000, [&]() {
             g_hFoundChild = nullptr;
             g_sFindExePath = QFileInfo(sExe).canonicalFilePath().toLower();
             EnumWindows(FindWndByExeProc, 0);
@@ -432,14 +518,81 @@ private slots:
         QVERIFY(hChild != nullptr);
         DWORD dwPid = 0;
         GetWindowThreadProcessId(hChild, &dwPid);
+        SKillGuard stKill;
+        stKill.m_pPid = &dwPid;
 
-        stMgr.ConsiderWindow(hChild, true);    // 终判：断链兑底应收纳
-        QVERIFY2(WaitCond(5000, [&]() { return sbx::IsGhosted(hChild); }),
-                 "断链（父死）+ 工程根内新进程应兑底收纳");
+        // 兑底（④命中过期册）或出生登记（偶被扫描入册）两路皆可——断言已收纳。
+        QVERIFY2(WaitCond(8000, [&]() { return sbx::IsGhosted(hChild); }),
+                 "可归因断链（父在过期册）+ 工程根内新进程应兑底收纳");
         QVERIFY(stMgr.GhostedCount() >= 1);
         stMgr.Shutdown();                      // 还原窗口停录像
         QVERIFY(!sbx::IsGhosted(hChild));
         KillPidTree(dwPid);
+        QTest::qWait(400);                     // 等句柄释放（AV/IME 短持锁）
+        QDir(sRoot).removeRecursively();       // 清空工程根（失败无害：序号防撞）
+    }
+
+    // 2026-11-19 ⓪ Agent 活跃闸判别：可归因断链链（④会放行的同构链）但 Agent
+    //   空闲——兑底必须关闭（用户口径：空闲期自己跑程序不收）。旧版（无⓪）
+    //   此处会收纳；断言只看本管理器 API（ConsiderWindow 拒绝+不入册），
+    //   环境免疫（并行实例抢先幽灵化不影响本管理器计数）。host 偶被出生扫描
+    //   入册时由出生登记路径收纳（无⓪闸）——属本用例外，QSKIP 让路。
+    void ProjectFallbackAgentIdleNotGhosted() {
+        if (QGuiApplication::platformName() != QLatin1String("windows")) {
+            QSKIP("需要真实 Win32 窗口（windows 平台）");
+        }
+        const QString sRoot = MakeScratchRoot();
+        QVERIFY(DeploySelfHost(sRoot));
+        const QString sExe = sRoot + QStringLiteral("/")
+                             + QFileInfo(QCoreApplication::applicationFilePath()).fileName();
+        CSandboxManager stMgr;
+        SAgentActiveReset stAgentGuard;         // 析构兑底复位⓪（本用例恒空闲态）
+        stAgentGuard.m_pMgr = &stMgr;
+        CSandboxManager::SSbxCfg stCfg;
+        stCfg.bEnable = true;
+        stCfg.bAutoGhost = true;
+        stCfg.bRecord = false;
+        stMgr.SetConfig(stCfg);
+        stMgr.SetProjectRoot(sRoot);
+        stMgr.Start();
+        {
+            QString sOut;                       // 显式复位（防上游用例泄漏置位）
+            QJsonObject oOff;
+            oOff.insert(QStringLiteral("on"), false);
+            QVERIFY(stMgr.Execute(QStringLiteral("agent_active"), oOff, sOut));
+        }
+
+        QVERIFY(SpawnAttributedOrphanChain(sRoot, sExe));
+
+        HWND hChild = nullptr;
+        QVERIFY(WaitCond(15000, [&]() {
+            g_hFoundChild = nullptr;
+            g_sFindExePath = QFileInfo(sExe).canonicalFilePath().toLower();
+            EnumWindows(FindWndByExeProc, 0);
+            return g_hFoundChild != nullptr;
+        }));
+        hChild = g_hFoundChild;
+        QVERIFY(hChild != nullptr);
+        DWORD dwPid = 0;
+        GetWindowThreadProcessId(hChild, &dwPid);
+        SKillGuard stKill;
+        stKill.m_pPid = &dwPid;
+
+        // 出出生扫描竞态（host 与 B 同时活着被拍中）→ host 入册：出生登记路径
+        //   无⓪闸会直收（钩子 SHOW 毫秒级先行，合法证据路径，非兑底）；未入册
+        //   → 兑底必须被⓪拒。两态都确定性通过：未入册态才承担⓪判别力（⓪若
+        //   回退，此态 ConsiderWindow 返回 true → QVERIFY2 必红）。
+        const bool bBorn = stMgr.IsAgentBornPid(dwPid);
+        if (!bBorn) {
+            QVERIFY2(!stMgr.ConsiderWindow(hChild, true),
+                     "Agent 空闲期可归因断链也不得兑底（⓪闸）");
+        }
+        QTest::qWait(1600);                     // 跨 sweep 自动收纳一拍（同口径）
+        QCOMPARE(stMgr.GhostedCount(), bBorn ? 1 : 0);
+        stMgr.Shutdown();
+        KillPidTree(dwPid);
+        QTest::qWait(400);                      // 等句柄释放（AV/IME 短持锁）
+        QDir(sRoot).removeRecursively();       // 失败无害：序号防撞
     }
 
     // 2026-10-09 收纳范围收紧实测：系统应用（notepad，树内子进程启动）不得被
@@ -753,6 +906,98 @@ private slots:
         CSandboxManager::ClearUserRoots();   // 防污染后续用例
     }
 
+    // 2026-11-10 用户链持久化回归（实害：用户经资源管理器双击 bat/启动器型 exe，
+    // 中转根退出后链上主进程失去豁免——运行中被 janitor 误杀、关闭 AutoCode 时被
+    // shutdown-sweep 误杀（janitor_kills.log 实锤 wpscloudsvr.exe/code.exe）、窗口
+    // 被兑底收纳隐形。修复=登记根记录创建时刻、退出除名时 (pid,created) 入历史
+    // 表，链判定活表+历史共用）。拓扑同生产「双击 bat」：根=cmd 中转（/c 拉起
+    // child-host 并等其退出），子=child-host（≈用户程序主进程）。
+    // 2026-11-10 用户链持久化回归（实害：用户经资源管理器双击 bat/启动器型 exe，
+    //   中转根退出后链上主进程失去豁免——运行中被 janitor 误杀、关闭 AutoCode 时被
+    //   shutdown-sweep 误杀（janitor_kills.log 实锤 wpscloudsvr.exe/code.exe）、窗口
+    //   被兑底收纳隐形。修复=登记根记录创建时刻、退出除名时 (pid,created) 入历史
+    //   表，链判定活表+历史共用）。拓扑同生产「双击 bat」：根=cmd 中转（/c 拉起
+    //   child-host 并等其退出），子=child-host（≈用户程序主进程）；登记时序同生产
+    //   （ShellExecuteEx 返回后立即登记，先于窗口弹出——cmd 拉起子进程有延迟；
+    //   若先等窗口再登记，钩子会在登记前零宽限直收：cmd 中转非直接子无宽限）。
+    void UserChainPersistsAfterRootExit() {
+        CSandboxManager stMgr;
+        CSandboxManager::SSbxCfg stCfg;
+        stCfg.bEnable = true;
+        stCfg.bAutoGhost = true;
+        stCfg.bRecord = false;
+        stMgr.SetConfig(stCfg);
+        // 工程根指向本测试 exe 目录：断链兑底可达——历史表豁免若失效，孤儿子
+        // 会被兑底收纳（断言 !IsGhosted 即有区分力）。
+        stMgr.SetProjectRoot(QCoreApplication::applicationDirPath());
+        stMgr.Start();
+
+        // 根=cmd 中转（/c 拉起子进程并等待，即"存活的中转启动器"）。
+        QProcess stCmd;
+        stCmd.setProcessChannelMode(QProcess::ForwardedChannels);
+        stCmd.start(QStringLiteral("cmd.exe"),
+            { QStringLiteral("/c"), QCoreApplication::applicationFilePath(),
+              QStringLiteral("--sandbox-child-host") });
+        QVERIFY(stCmd.waitForStarted(5000));
+        const DWORD dwRootPid = static_cast<DWORD>(stCmd.processId());
+        // 生产时序：ShellExecuteEx 返回后立即登记根（真句柄——除名入史需可取
+        //   创建时刻；所有权移交登记表）。
+        HANDLE hRoot = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                   FALSE, dwRootPid);
+        QVERIFY(hRoot != nullptr);
+        CSandboxManager::RegisterUserRoot(dwRootPid, hRoot);
+
+        // 等子窗口出现（可见顶层、标题含 sandbox-child-host）。
+        HWND hKid = nullptr;
+        QVERIFY(WaitCond(10000, [&]() {
+            hKid = nullptr;
+            EnumWindows([](HWND h, LPARAM lp) {
+                wchar_t wsTitle[128] = {};
+                if (GetWindowTextW(h, wsTitle, 128) > 0 && IsWindowVisible(h)
+                        && GetAncestor(h, GA_ROOT) == h
+                        && wcsstr(wsTitle, L"sandbox-child-host") != nullptr) {
+                    *reinterpret_cast<HWND*>(lp) = h;
+                    return FALSE;
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&hKid));
+            return hKid != nullptr;
+        }));
+        QVERIFY(hKid != nullptr);
+        DWORD dwKidPid = 0;
+        GetWindowThreadProcessId(hKid, &dwKidPid);
+        QVERIFY(dwKidPid != 0 && dwKidPid != dwRootPid);
+
+        // ① 根活：链命中活表，豁免不收（含 sweep 自动路径一拍）。
+        QVERIFY(!stMgr.ConsiderWindow(hKid));
+        QTest::qWait(1600);
+        QVERIFY2(!sbx::IsGhosted(hKid), "根活时链上窗口不得被收");
+
+        // ② 根死（模拟 bat/启动器退出）→ 断链 → 历史表链识别仍豁免。
+        //    父表缓存 500ms 过期后再判定（快照含"活子→死父"映射）。
+        stCmd.kill();
+        QVERIFY(stCmd.waitForFinished(3000));
+        QTest::qWait(900);
+        QVERIFY(!stMgr.ConsiderWindow(hKid));   // 触发 PruneUserRoots 入史 + 链判定
+        QTest::qWait(3000);   // 跨 sweep 自动收纳一拍：兑底收纳必须被历史表豁免挡住
+        QVERIFY2(!sbx::IsGhosted(hKid),
+                 "根死断链后历史表链识别必须仍豁免（兑底收纳被挡）");
+
+        // ③ IsUserChainPid：孤儿子命中（历史表路径）；无关进程不命中。
+        QVERIFY2(CSandboxManager::IsUserChainPid(dwKidPid),
+                 "根退出后链上后代仍应识别为用户链");
+        QVERIFY2(!CSandboxManager::IsUserChainPid(4),
+                 "System 无关进程不得命中用户链");
+
+        // 清场：杀孤儿子（防残窗泄漏），清登记与历史表（防污染后续用例）。
+        if (HANDLE hP = OpenProcess(PROCESS_TERMINATE, FALSE, dwKidPid)) {
+            TerminateProcess(hP, 1);
+            CloseHandle(hP);
+        }
+        stMgr.Shutdown();
+        CSandboxManager::ClearUserRoots();
+    }
+
     // 2026-10-08 零闪现收纳回归（SmartStore 工程实测：回归跑批反复启被测程序，
     // 旧逻辑一律先排 1.2s 宽限 → 每个窗口都先裸奔一下，用户桌面反复闪窗）。
     // 孙进程窗口（隔代后代 = 生产 Agent 链形态）首次判定即收纳，不进宽限队列。
@@ -820,69 +1065,82 @@ private slots:
         }
     }
 
-    // 2026-10-14 断链兜底回归（Compositer 工程实测「测试窗口一直弹出」根因）：
-    //   Agent 用 powershell Start-Process / cmd start 等中间人方式启动被测程序，
-    //   中间 shell 秒退 → 被测程序主窗口弹出时父进程已死，进程树爬链第一跳即断，
-    //   旧版不收纳 → 窗口裸奍弹到用户桌面。新逻辑：树外但 exe 在工程根内且进程
-    //   新建 → 兑底收纳（工程外仍拒绝）。
+    // 2026-10-14 断链兑底回归（Compositer 实测引入；2026-11-19 ④父归因闸判别
+    //   改版，用户实害回归：从终端/启动器启动工程内 exe、用毕关终端——①②③⓪
+    //   撞齐被批量幽灵化，两窗收纳戳仅差 16ms）：直接 cmd start 断链孤儿
+    //   （cmd=测试进程直接子，从不在 Agent 出生链册上）+ Agent 活跃 + exe 在
+    //   工程根 → 永不兑底。旧版（无④）此处会收走。断言只看本管理器 API
+    //   （拒绝+不入册）——环境免疫：并行实例（旧 DLL 无④）抢先幽灵化窗口不
+    //   影响本管理器计数。host 偶被出生扫描入册时由出生登记路径直收——属本
+    //   用例外，QSKIP 让路。
     void BrokenChainFallback() {
-        // 中间人启动（生产形态）：cmd /c start → cmd 立即退出，被测程序成孤儿。
-        const QString sExe = QCoreApplication::applicationFilePath();
+        if (QGuiApplication::platformName() != QLatin1String("windows")) {
+            QSKIP("需要真实 Win32 窗口（windows 平台）");
+        }
+        // 非普通 QTemporaryDir（%TEMP% 下会被本管理器 IsTempArtifactPid（⓪开后
+        //   无④闸）抢先命中），也不用 applicationDirPath（在 AutoCode 工程根内，
+        //   并行实例的旧 DLL 工程兑底会抢先命中）——独立 scratch 根只让①在本
+        //   管理器命中，④成为唯一拒因。
+        const QString sRoot = MakeScratchRoot();
+        QVERIFY(DeploySelfHost(sRoot));
+        const QString sExe = sRoot + QStringLiteral("/")
+                             + QFileInfo(QCoreApplication::applicationFilePath()).fileName();
+
+        // 终端同构：cmd /c start → cmd 立即退出，被测成孤儿（父从不在册）。
         QVERIFY(QProcess::startDetached(QStringLiteral("cmd.exe"),
             { QStringLiteral("/c"), QStringLiteral("start"),
               QStringLiteral("/min"), QString(),
-              sExe, QStringLiteral("--sandbox-child-host") }));
+              QDir::toNativeSeparators(sExe),
+              QStringLiteral("--sandbox-child-host") }));
 
-        // 等孤儿窗口出现（可见顶层、标题含 sandbox-child-host）。
+        // 等孤儿窗口出现（按 exe 路径精确找窗：按标题会误拾其他用例泄漏的同名宿主）。
         HWND hKid = nullptr;
-        QVERIFY(WaitCond(10000, [&]() {
-            hKid = nullptr;
-            EnumWindows([](HWND h, LPARAM lp) {
-                wchar_t wsTitle[128] = {};
-                if (GetWindowTextW(h, wsTitle, 128) > 0 && IsWindowVisible(h)
-                        && GetAncestor(h, GA_ROOT) == h
-                        && wcsstr(wsTitle, L"sandbox-child-host") != nullptr) {
-                    *reinterpret_cast<HWND*>(lp) = h;
-                    return FALSE;
-                }
-                return TRUE;
-            }, reinterpret_cast<LPARAM>(&hKid));
-            return hKid != nullptr;
+        QVERIFY(WaitCond(15000, [&]() {
+            g_hFoundChild = nullptr;
+            g_sFindExePath = QFileInfo(sExe).canonicalFilePath().toLower();
+            EnumWindows(FindWndByExeProc, 0);
+            return g_hFoundChild != nullptr;
         }));
+        hKid = g_hFoundChild;
         QVERIFY(hKid != nullptr);
         DWORD dwKidPid = 0;
         GetWindowThreadProcessId(hKid, &dwKidPid);
+        SKillGuard stKill;
+        stKill.m_pPid = &dwKidPid;
 
         CSandboxManager stMgr;
+        SAgentActiveReset stAgentGuard;
+        stAgentGuard.m_pMgr = &stMgr;
         CSandboxManager::SSbxCfg stCfg;
         stCfg.bEnable = true;
         stCfg.bAutoGhost = true;
         stCfg.bRecord = false;
         stMgr.SetConfig(stCfg);
-
-        // 反例：工程根指向无关目录 → 不兑底（窗口保持可见）。
-        QTemporaryDir stDir;
-        stMgr.SetProjectRoot(stDir.path());
+        stMgr.SetProjectRoot(sRoot);            // ①exe 在工程根：命中（④是唯一拒因）
         stMgr.Start();
-        QVERIFY2(!stMgr.ConsiderWindow(hKid), "工程外孤儿不得兑底收纳");
-        QTest::qWait(1200);
-        QVERIFY2(!sbx::IsGhosted(hKid), "工程外孤儿不得被鬼化");
-
-        // 正例：工程根指向 exe 所在目录（生产中即被测工程产物目录）→ 兑底收纳
-        //   （宽限 800ms 终判后鬼化；钩子/扫描自动路径同样覆盖）。
-        stMgr.SetProjectRoot(QCoreApplication::applicationDirPath());
-        QVERIFY2(WaitCond(4000, [&]() { return sbx::IsGhosted(hKid); }),
-                 "工程内新建孤儿窗口应被断链兑底收纳");
-        QCOMPARE(stMgr.GhostedCount(), 1);
-
-        // 清场：杀孤儿进程（防后续构建 LNK1104）。
-        if (dwKidPid != 0) {
-            if (HANDLE hP = OpenProcess(PROCESS_TERMINATE, FALSE, dwKidPid)) {
-                TerminateProcess(hP, 1);
-                CloseHandle(hP);
-            }
+        {
+            QString sOut;
+            QJsonObject oOn;
+            oOn.insert(QStringLiteral("on"), true);
+            QVERIFY(stMgr.Execute(QStringLiteral("agent_active"), oOn, sOut));
         }
+
+        // 出出生扫描竞态（host 与 cmd 同时活着被拍中）→ host 入册：出生登记路径
+        //   不过④会直收（钩子 SHOW 毫秒级先行，合法证据路径，非兑底）；未入册
+        //   → 兑底必须被④拒。两态都确定性通过：未入册态才承担④判别力（④若
+        //   回退，此态 ConsiderWindow 返回 true → QVERIFY2 必红）。
+        const bool bBorn = stMgr.IsAgentBornPid(dwKidPid);
+        if (!bBorn) {
+            QVERIFY2(!stMgr.ConsiderWindow(hKid, true),
+                     "父不可归因（终端/启动器启动）+ Agent 活跃 + 工程根内也不得兑底（④闸）");
+        }
+        QTest::qWait(1600);                     // 跨 sweep 自动收纳一拍（同口径）
+        QCOMPARE(stMgr.GhostedCount(), bBorn ? 1 : 0);
+
         stMgr.Shutdown();
+        KillPidTree(dwKidPid);
+        QTest::qWait(400);                     // 等句柄释放（AV/IME 短持锁）
+        QDir(sRoot).removeRecursively();       // 失败无害：序号防撞
     }
 
     // 2026-10-26 出生登记兑底回归（QuickTool 工程实测「%TEMP% 副本测试窗口裸弹」
@@ -964,7 +1222,12 @@ private slots:
         QVERIFY2(WaitCond(6000, [&]() { return sbx::IsGhosted(hKid); }),
                  "工程外副本孤儿窗口应被出生登记兜底收纳");
         log("ghosted");
-        QCOMPARE(stMgr.GhostedCount(), 1);
+        // 2026-11-19 环境干扰容忍：并行 AutoCode 实例（Agent 活跃）的 %TEMP%
+        //   兑底（IsTempArtifactPid，无④父归因闸）可能抢先幽灵化本夹具——
+        //   IsGhostableShape 的 IsGhosted 早退使本管理器不入册（count 0）。
+        //   窗口不裸弹（已被收）即目标达成；无干扰时本管理器必须入册。
+        QVERIFY2(stMgr.GhostedCount() >= 1 || sbx::IsGhosted(hKid),
+                 "出生登记孤儿应被收纳（本管理器入册，或被并行实例抢先幽灵化）");
 
         // 清场：先还原窗口再杀进程树（防 QTemporaryDir 析构时文件被锁）。
         log("shutdown begin");
@@ -1463,6 +1726,7 @@ void InstallHostSelfTimeout(QApplication& a_app) {
 }   // namespace
 
 int main(int argc, char** argv) {
+    CCrashDump::Install();   // 2026-11-10 取证：dump 落 <exe>/dump/
     for (int i = 1; i < argc; ++i) {
         if (qstrcmp(argv[i], "--sandbox-grand-host") == 0) {
             // 2026-10-30 保持原 QProcess 阻塞等待。注：本机实测 mid 被终结时孙

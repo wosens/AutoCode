@@ -89,6 +89,10 @@ public:
     // 2026.09.09 v2.1.133 测试隔离：单测/端到端测试把 models.json 指到临时路径，
     //   杜绝测试写盘污染真实 ~/.pi（该类误踩已三犯：陈旧表被测试还原动作带回）。空=真实路径。
     static void SetModelsJsonPathOverrideForTest(const QString& a_sPath);    // ~/.pi/agent/models.json
+    // 2026-11-11 宿主保护测试注入：确认弹窗子进程可执行路径（缺省=AutoCode.exe
+    //   自身；测试指向 stub 脚本验证「ask stdout/退出码 → confirmed 帧翻译」链路，
+    //   避免递归——测试 exe 自身无 --ask 分派会递归跑整套测试）。
+    static void SetAskExePathOverrideForTest(const QString& a_sPath) { s_sAskExeOverride = a_sPath; }
     static bool    WritePiModelsJson();   // 合并写 models.json（true=写成功/无需写）
     static QString PiSettingsJsonPath();  // ~/.pi/agent/settings.json
     // 2026.08.28 429 TPM/RPM 限流自愈：pi 轮级自动重试（settings.retry，默认 3 次、
@@ -181,6 +185,9 @@ private:
                         const QString& a_sResumeSid, bool a_bFork,
                         int a_iAutocompactK, bool a_bEnableAskUser, bool a_bRpc);
     void SendRpcFrame(const QJsonObject& a_oCmd);   // JSON 命令帧写 stdin（LF 结尾）
+    void HandleExtensionUiRequest(const QJsonObject& oRoot);   // 2026-11-11 宿主保护：confirm→ask 弹窗
+    void SendUiConfirmResponse(const QString& a_sReqId, bool a_bConfirmed);   // 回 extension_ui_response
+    static QString GuardExtensionPath();     // 宿主保护扩展路径（exe 同级 pi\autocode-guard.ts；缺文件回空）
     double ComputeTurnCost() const;          // 轮内 token 分量 × 单价折算（$/M）
     void HandleLine(const QByteArray& a_sLine);   // NDJSON 事件分发
     void HandleMessageEnd(const QJsonObject& oMsg);
@@ -230,4 +237,12 @@ private:
     qint64        m_iNoMsgBytes = 0;       // 本次无消息窗口累计字节（slotOnStdOut 累加）
     qint64        m_iNoMsgBytesAtHint = 0; // 上次提示时的字节快照（算窗口速率）
     QTimer*     m_pStallTimer = nullptr;  // 停滞巡检定时器（30s 一拍）
+    // —— 2026-11-11 宿主保护（GitLab 实害根治）：pi 守护扩展 confirm 路由 ——
+    //   扩展 tool_call hook 检出「杀 AutoCode 宿主」命令时经 RPC extension_ui_request
+    //   (confirm) 请求用户确认；runner 把它转成本实例 ask 弹窗（--ask --options）
+    //   异步等答复后回 extension_ui_response。pending 串行（新请求到达即 cancel 旧防御）；
+    //   ask 子进程退出码 0 且回答=「允许」才放行，其余（取消/超时/关闭/其它回答）一律拒绝。
+    QProcess*   m_pUiAsk = nullptr;       // 进行中的确认弹窗子进程（AutoCode.exe --ask）
+    QString     m_sPendingUiReqId;        // 对应的 extension_ui_request id（响应帧回填）
+    static QString s_sAskExeOverride;     // 测试注入（见 SetAskExePathOverrideForTest，public 区）
 };

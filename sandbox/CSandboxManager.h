@@ -81,6 +81,11 @@ public:
 
     // 出生登记查询（诊断/测试用）：进程是否在链活期间被登记为 Agent 后代。
     bool IsAgentBornPid(DWORD a_dwPid) const;
+    // 2026-11-19 断链兑底父归因：直接父 pid 是否可归因到 Agent 出生链（活册
+    //   m_aAgentBorn 或过期册 m_aAgentBornExited 命中，登记时刻不晚于子创建
+    //   ——pid 复用弱防护）。查不到=父是用户终端/其他软件的启动器，兑底一律
+    //   拒绝。调用方须持 m_mtxPidMap（锁序 pidMap→born 恒序，绝不反向嵌套）。
+    bool ParentAgentAttributed(DWORD a_dwParentPid, qint64 a_iChildCreatedMs) const;
     // 出生登记 janitor 兑底宽限（仅测试用）：默认 10 分钟（根 runner 退出后，
     //   其遗留被测/拉起进程超时自动终结——QuickTool 实测记事本残留不清理）。
     void SetBornJanitorGraceForTest(int a_iMs) { m_iBornJanitorGraceMs = a_iMs; }
@@ -104,10 +109,28 @@ public:
         DWORD   dwPid = 0;
         QString sExe, sTitle;
         qint64  iGhostAtMs = 0;
+        int     eReason = 0;           // 2026-11-20 收纳来源（EGhostReason）
         QString sRecPath;             // 首段录像路径（空=未录）
         bool    bRecording = false;
     };
     QList<SRow> Rows() const;
+
+    // 2026-11-20 收纳来源（可观测性）：自动收纳的判定路径随条目记录，并在对话框/
+    //   审计日志（sandbox/ghost_captures.log）公示——收纳本身无声，用户看到窗口
+    //   消失时无从分辨被收的是谁的实例（实测：同名 MPlatform_QT.exe 多副本并存
+    //   ——用户自开的热点收集器/插件宿主 vs Agent 测试构建，仅路径不同）。凭来源
+    //   + exe 全路径 + pid 即可一眼确认「收的是 Agent 测试实例、凭什么收」。
+    enum EGhostReason {
+        kGhostTree    = 0,   // Agent 进程树内（runner→shell→被测程序链）
+        kGhostLaunch  = 1,   // sandbox launch 代启动（主进程 CreateProcess 手工根）
+        kGhostBorn    = 2,   // 出生登记册兜底（链活期间登记、链断后窗口弹出）
+        kGhostProject = 3,   // 工程产物兑底（exe 在工程根内+断链+新建+父归因 Agent）
+        kGhostTemp    = 4,   // 临时目录产物兑底（%TEMP%/~Temperary）
+        kGhostReadopt = 5,   // 跨实例续收纳（幽灵残留/曾收纳标记+工程内）
+        kGhostManual  = 6,   // 显式 add（--sandbox add）
+    };
+    // 来源中文短名（对话框「来源」列与审计日志 why= 字段共用）。
+    static QString GhostReasonText(int a_eReason);
     QString RecordDir() const;
     QString ShotDir() const;
     bool IsEnabled() const { return m_stCfg.bEnable; }
@@ -127,9 +150,24 @@ public:
     //   （自身或其子进程）的新窗口不收纳不录像；若登记前已被收纳（ShellExecuteEx
     //   内部泵消息致钩子判定先行的竞态）则立即还原停录像。Agent 启动的测试程序
     //   不经此登记，照常收纳录像。
+    //   2026.11.10 用户链持久化（v 实害根治）：登记根退出后除名会让其中转链失去
+    //   豁免——用户双击 bat（cmd 直接子不登记）bat 内启动的程序、双击启动器型
+    //   exe（启动器拉起主进程后退出）的主进程，均被 OnBirthScan 误登记为 Agent
+    //   出生进程：运行中被 janitor-root-dead 击杀（日志实锤 wpscloudsvr.exe、
+    //   code.exe、adb.exe），关闭 AutoCode 时被退出兑底清理（shutdown-sweep）
+    //   击杀（用户报告「关闭时程序自动消失」）；豁免失效后主进程窗口还会被
+    //   ConsiderWindow 收纳隐形（Ghost alpha=1）。根治：登记时记录根进程创建
+    //   时刻；退出除名时 (pid,created) 移入历史表（上限 FIFO）；链判定（活表+
+    //   历史）供出生登记排除、收纳豁免、janitor/退出清理击杀复核共用——用户
+    //   链全程不入 Agent 册、不被收、不被杀。
     static void RegisterUserRoot(DWORD a_dwPid, HANDLE a_hProc);
     // 测试用：清空豁免登记表（prod 不调；进程退出句柄随终）。
     static void ClearUserRoots();
+    // 2026.11.10 用户链判定（公共，自取锁短临界区）：a_dwPid 沿父表爬到 AutoCode
+    //   （或断链）途中，任一跳命中用户豁免根（活表/历史表，pid+创建时刻双匹配）
+    //   → 用户链。janitor/退出清理击杀前复核 + 出生登记排除共用。父表快照由内部
+    //   500ms 防陈旧口径取（复用 TreePid 同款守卫）。
+    static bool IsUserChainPid(DWORD a_dwPid);
 
 signals:
     void sigChanged();       // 窗口表/录像状态变化（对话框刷新）
@@ -167,7 +205,7 @@ private:
     bool LaunchAut(const QJsonObject& a_oArgs, QString& a_sOut);
     void RestoreEntriesOfPid(DWORD a_dwPid);               // 登记豁免时回扫还原（兑底网）
     void RestoreEntriesOfPidLocked(DWORD a_dwPid);         // 持锁实现（tryLock 外壳内部用）
-    void GhostAndTrack(HWND a_hWnd);
+    void GhostAndTrack(HWND a_hWnd, int a_eReason);   // 幽灵化+入册（a_eReason=EGhostReason，随条目公示）
     bool TreePid(DWORD a_dwPid);           // 属本进程树（或手工根）
     DWORD ParentOfPid(DWORD a_dwPid) const;   // 2026-10-26 pid 父查询（锁内读表）
     HWND ArgHwnd(const QJsonObject& a_oArgs, bool* a_pbOk) const;
@@ -178,6 +216,24 @@ private:
     static QList<QPair<DWORD, HANDLE>>& UserRoots();
     static QMutex& UserRootsMtx();
     static void PruneUserRoots();          // 退出的登记根除名（关句柄）
+    // 2026.11.10 用户链持久化：登记根创建时刻（UserRootsMtx 保护，与 UserRoots
+    //   平行同键）+ 退出根历史表（FIFO 上限 kUserChainHistMax）。历史表条目
+    //   (pid, createdMs) 双匹配防 pid 复用；created=0（保护进程拿不到）不入史。
+    static QHash<DWORD, qint64>& UserRootCreated();
+    static QList<QPair<DWORD, qint64>>& UserChainHist();
+    static QMutex& UserChainMtx();
+    // 快照活根+历史（UserRootsMtx → UserChainMtx 顺序，调用方不得已持 pidMap——
+    // 全局锁序 UserRootsMtx → UserChainMtx → pidMap）。
+    static void SnapshotUserChains(QList<QPair<DWORD, qint64>>* a_pRoots,
+                                   QList<QPair<DWORD, qint64>>* a_pHist);
+    // 纯判定：调用方已持 pidMap（读 a_oMap/a_oCreated 快照），链上任一跳命中
+    //   a_aRoots/a_aHist（pid 相等且创建时刻相等；created 任一端为 0 时退化为仅
+    //   pid 匹配，方向保守——少杀少收，误放 Agent 程序可后续显式 add）。
+    static bool UserChainHitInMaps(DWORD a_dwPid,
+                                   const QList<QPair<DWORD, qint64>>& a_aRoots,
+                                   const QList<QPair<DWORD, qint64>>& a_aHist,
+                                   const QHash<DWORD, DWORD>& a_oMap,
+                                   const QHash<DWORD, qint64>& a_oCreated);
 
     // 2026-10-01 并发模型：m_aEntries 等状态被工作线程（Execute）、UI 线程（扫描/
     //   对话框）、钩子线程（ConsiderWindow）交叉访问——m_mtxState 串行化；
@@ -197,6 +253,10 @@ private:
     QTimer                     m_tBirth;              // 出生登记扫描器（2026-10-26）
     QHash<DWORD, qint64>       m_aAgentBorn;          // pid→创建时刻（出生登记表）
     QHash<DWORD, DWORD>        m_aBornRoot;           // pid→根 runner pid（出生归属，2026-10-26 janitor）
+    // 2026-11-19 断链兑底父归因过期册：Agent 出生进程退出除名时转入
+    //   （pid→(创建时刻, 退出时刻)），15 分钟 TTL——供 IsProjectTestPid 父归因
+    //   查询（父闪退后其启动的被测程序仍可归因；用户终端/其他软件启动器查不到）。
+    QHash<DWORD, QPair<qint64, qint64>> m_aAgentBornExited;   // m_mtxBorn 保护
     int                        m_iBornJanitorGraceMs = 10 * 60 * 1000;  // 根死后遗留兑底宽限（测试可缩短）
     QSet<DWORD>                m_aSeenPids;           // 上轮全量 pid（差分找新增）
     mutable QMutex             m_mtxBorn;             // m_aAgentBorn 跨线程（UI写/钩子读）
@@ -211,6 +271,7 @@ private:
         DWORD              dwPid = 0;
         QString            sExe, sTitle;
         qint64             iGhostAtMs = 0;
+        int                eReason = 0;   // 2026-11-20 收纳来源（EGhostReason，RebuildCacheLocked 转入 SRow）
         CSandboxRecorder*  pRec = nullptr;   // 无父对象：finished 后 deleteLater
         QString            sRecPath;
     };

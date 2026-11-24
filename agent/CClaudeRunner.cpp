@@ -594,11 +594,10 @@ void CClaudeRunner::StartStage(const QString& a_sWorkDir,
     if (ClaudeSupportsPartialMessages()) {
         aArgs << QStringLiteral("--include-partial-messages");
     }
-    if (a_iAutocompactK > 0 && ClaudeSupportsAutocompact()) {
-        // --autocompact <tokens>：上下文逼近窗口时自动压缩兜底（v2.1.221+，ad-hoc 长会话用）。
-        //   2026.08.27 旧版 CLI 无此选项，探测不支持则不带（否则 unknown option 秒退）。
-        aArgs << QStringLiteral("--autocompact") << QStringLiteral("%1k").arg(a_iAutocompactK);
-    }
+    // 2026-11-20 --autocompact 参数移至模型注入块后追加（值须用真实上下文窗口，
+    //   见注入块内注释；2026-11-20 glm 96k 拒启 + 1M 假设撞穿 128K 双实害）。
+    //   此处只记录启用意向，旧版 CLI 无此选项则整段不带（否则 unknown option 秒退）。
+    const bool bAutoCompactArmed = (a_iAutocompactK > 0 && ClaudeSupportsAutocompact());
     // 2026-11-07 O1 稳定约束系统层通道（《提示词注入链路分析》§4-O1）：ask_user/
     //   沙箱说明与编排器稳定约束（记录/权限/任务记忆，每轮一致）合并为单一
     //   --append-system-prompt——约束不再挤占 user prompt（系统层指令权重更高）；
@@ -719,6 +718,31 @@ void CClaudeRunner::StartStage(const QString& a_sWorkDir,
                         oSetEnv.insert(QStringLiteral("ANTHROPIC_DEFAULT_SONNET_MODEL"), pUse->sModelId);
                         oSetEnv.insert(QStringLiteral("ANTHROPIC_DEFAULT_HAIKU_MODEL"), pUse->sModelId);
                         oSetEnv.insert(QStringLiteral("ANTHROPIC_DEFAULT_OPUS_MODEL"), pUse->sModelId);
+                        // 2026-11-20 真实窗口告知 CLI：--autocompact 是「窗口」语义（CLI 按
+                        //   窗口比例自动压缩，合法值 100k~1M）——旧口径传「窗口×75%」对
+                        //   glm 等 128K 窗口模型算出 96k 低于下限，CLI 直接拒启；且 CLI 对
+                        //   不认识的模型按 1M 假设、永不自动压缩，glm 会话干到上下文过
+                        //   128K 后每轮 500 死局（2026-11-20「排查崩溃原因」助手实录：
+                        //   新会话跑 ~13 分钟必撞穿）。经 env
+                        //   CLAUDE_CODE_AUTO_COMPACT_WINDOW 精确告知（CLI 对未知模型窗口
+                        //   的官方修正通道，优先于 settings，实测 2.1.325 生效）。
+                        //   2026-11-21 比例接入：a_iAutocompactK = 窗口 × [Adhoc]
+                        //   AutoCompactPct（调用方 AutoCompactKFor 换算）——claude 与其余
+                        //   后端统一「有效阈值 = 窗口 × 比例」语义：条目窗口保持真实规格
+                        //   （如 glm-5.3=1M）不动，想让会话更小只调比例（用户需求：不改
+                        //   窗口确保上下文不超有效上限；中继大载荷实测 ~49 万 token 时通
+                        //   时断 → 比例 20~30% 即钳在 20-30 万）。首轮 LastModel 未知时
+                        //   调用方按默认窗口换算（保守偏小，方向安全）；<100k 钳到 CLI
+                        //   合法下限，env 同值保持一致。
+                        if (bAutoCompactArmed) {
+                            const int iK = qBound(100, a_iAutocompactK, 1000);
+                            oEnv.insert(QStringLiteral("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+                                        QString::number(iK) + QLatin1String("000"));
+                            oSetEnv.insert(QStringLiteral("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+                                           QString::number(iK) + QLatin1String("000"));
+                            aArgs << QStringLiteral("--autocompact")
+                                  << QStringLiteral("%1k").arg(iK);
+                        }
                         QJsonObject oSet;
                         oSet.insert(QStringLiteral("env"), oSetEnv);
                         QFile fSet(m_sModelSettingsPath);
@@ -776,6 +800,25 @@ void CClaudeRunner::StartStage(const QString& a_sWorkDir,
                     "激活条目），走 claude 自身配置（~/.claude/settings.json）——"
                     "若模型/网关不对请检查「设置 → 大模型表」"));
             }
+            // 2026-11-13 LLM 代理（条目勾「使用代理」→ [Agent] 代理设置生效时注入子进程
+            //   env；claude 官方认 HTTPS_PROXY，NO_PROXY 免回环，详见基类说明）。
+            {
+                const QString sLlmProxy = CAgentRunnerBase::ResolveLlmProxyUrl(pUse ? pUse->bUseProxy : false);
+                if (!sLlmProxy.isEmpty()) {
+                    CAgentRunnerBase::InjectLlmProxyEnv(oEnv, sLlmProxy);
+                    emit sigInfo(QStringLiteral("[claude-model] LLM 请求经代理：%1")
+                                     .arg(sLlmProxy));
+                }
+                m_sDiagProxyUrl = sLlmProxy;   // 失败直探同源（否则代理在通时代理会误诊为网关问题）
+            }
+        }
+        // 2026-11-20 未注入模型（跟随关/表空/非 anthropic 条目）时窗口未知：保留
+        //   autocompact 启用，值钳进 CLI 合法区（100k~1M），防旧口径 96k 拒启。
+        if (bAutoCompactArmed
+                && !aArgs.contains(QStringLiteral("--autocompact"))) {
+            aArgs << QStringLiteral("--autocompact")
+                  << QStringLiteral("%1k")
+                         .arg(qBound(100, a_iAutocompactK, 1000));
         }
         // 2026-10-08 Claude 专属参数（与共享表无关，设了就注入）。
         if (s_iMaxThinkTok > 0) {
@@ -1607,6 +1650,11 @@ void CClaudeRunner::HandleLine(const QByteArray& a_sLine, int a_iEpoch) {
                             oPE.insert(QStringLiteral("AUTOCODE_PROBE_MODEL"),
                                        m_sDiagModel.isEmpty()
                                            ? QStringLiteral("glm-5.3") : m_sDiagModel);
+                            // 2026-11-13 直探与真实请求同源走代理（NODE_USE_ENV_PROXY
+                            //   激活 node fetch 的 env 代理），保「claude 能通否」对比语义。
+                            if (!m_sDiagProxyUrl.isEmpty()) {
+                                CAgentRunnerBase::InjectLlmProxyEnv(oPE, m_sDiagProxyUrl);
+                            }
                             const qint64 iT0n = QDateTime::currentMSecsSinceEpoch();
                             auto* pProc = new QProcess(this);
                             pProc->setProcessEnvironment(oPE);
@@ -1792,11 +1840,22 @@ void CClaudeRunner::HandleLine(const QByteArray& a_sLine, int a_iEpoch) {
         //   「No conversation found with session ID」，工程自其他电脑拷贝时必现——
         //   助手档 sid 随工程走、会话数据在 ~/.claude 不随工程走）→ 不发失败，从参数
         //   剥离 --resume/--fork-session 杀进程，静默新建会话重发本轮（仅一次）。
+        //   2026-11-20 补第二形态：CLI 2.1.325 对非 UUID/非会话标题的 sid 在参数校验期
+        //   即拒（「requires a valid session ID … is not a UUID」）——档里的 sid 是
+        //   网关侧会话锚（如 HarnessGateway 宿主写入的数字号「777189」）时必现，
+        //   同走本自愈（2026-11-20 HarnessAgent 工程「排查崩溃原因」助手实录）。
+        const QString sStderrAll = m_aStderrTail.join(QStringLiteral(" "));
+        const bool bResumeNotFound =
+            sStderrAll.contains(QStringLiteral("No conversation found with session ID"),
+                                Qt::CaseInsensitive);
+        const bool bResumeBadShape =
+            !bResumeNotFound
+            && sStderrAll.contains(QStringLiteral("requires a valid session ID"),
+                                   Qt::CaseInsensitive);
+        const bool bResumeDangling = bResumeNotFound || bResumeBadShape;
         if (!bOk && !m_bResumeDropped
             && m_aLastArgs.contains(QStringLiteral("--resume"))
-            && m_aStderrTail.join(QStringLiteral(" "))
-                   .contains(QStringLiteral("No conversation found with session ID"),
-                              Qt::CaseInsensitive)) {
+            && bResumeDangling) {
             m_bResumeDropped = true;
             m_bQuietRestart  = true;
             m_bFinished      = false;
@@ -1814,8 +1873,12 @@ void CClaudeRunner::HandleLine(const QByteArray& a_sLine, int a_iEpoch) {
                     ++i;
                 }
             }
-            emit sigInfo(QStringLiteral("↻ 会话在本机不存在（工程可能自其他电脑拷贝，"
-                                        "会话数据不随工程走），自动新建会话重发本轮…"));
+            emit sigInfo(bResumeNotFound
+                             ? QStringLiteral("↻ 会话在本机不存在（工程可能自其他电脑拷贝，"
+                                              "会话数据不随工程走），自动新建会话重发本轮…")
+                             : QStringLiteral("↻ 档里的 sid 非本机 claude 会话 id（网关侧"
+                                              "会话锚/异机档常见，CLI 参数校验期即拒），"
+                                              "自动新建会话重发本轮（原对话上下文不再续跑）…"));
             if (m_pProc != nullptr && m_pProc->state() != QProcess::NotRunning) {
                 KillProcessTree();   // 收尾信号走 slotOnFinished 的 QuietRestart 分支重拉（整树终止防新旧双跑）
             }
@@ -1860,12 +1923,16 @@ void CClaudeRunner::HandleLine(const QByteArray& a_sLine, int a_iEpoch) {
                                        " 指向可用网关）后再试");
             }
             // 2026.08.27 悬空 resume 兕底提示（自动降级已用尽/未命中时）：会话 id 不跨机。
-            if (m_aStderrTail.join(QStringLiteral(" "))
-                    .contains(QStringLiteral("No conversation found with session ID"),
-                               Qt::CaseInsensitive)) {
+            if (sStderrAll.contains(QStringLiteral("No conversation found with session ID"),
+                                    Qt::CaseInsensitive)) {
                 sMsg += QStringLiteral("；处理：该会话 id 在本机不存在（工程/助手档自其他电脑"
                                        "拷贝时常见，会话数据不随工程走），正常应已自动新建会话"
                                        "重试；若仍失败，请新建一个助手再发");
+            } else if (sStderrAll.contains(QStringLiteral("requires a valid session ID"),
+                                           Qt::CaseInsensitive)) {
+                sMsg += QStringLiteral("；处理：档里的 sid 非本机 claude 会话 id（网关侧会话锚/"
+                                       "异机档常见），正常应已自动新建会话重试；"
+                                       "若仍失败，请新建一个助手再发");
             }
         }
         emit sigFinished(bOk, sMsg, iFinIn, iFinOut, dCost, sSid);

@@ -121,11 +121,13 @@ CCodexProxy::~CCodexProxy() {
 }
 
 bool CCodexProxy::Start(const QUrl& a_sTargetBase, int a_iMaxTokens,
-                        const QString& a_sWorkDir) {
+                        const QString& a_sWorkDir,
+                        const QNetworkProxy& a_upProxy) {
     Shutdown();
     m_urlTarget = a_sTargetBase;
     m_iMaxTokens = a_iMaxTokens;
     m_sWorkDir = a_sWorkDir;
+    m_upProxy = a_upProxy;   // 2026-11-13 上游代理（NoProxy=直连；详见头文件）
     if (!m_pServer->listen(QHostAddress::LocalHost, 0)) {
         return false;
     }
@@ -234,7 +236,10 @@ void CCodexProxy::TryForward(SConn* a_pConn) {
     //   （如 Clash 的 127.0.0.1:7897），经 HTTP 代理隧道连内网网关报
     //   「The proxy type is invalid for this operation」→ 502（实测：curl 直连正常、
     //   程序内 100% 失败，即用户任务「502 Bad Gateway」的根因）。
-    pUp->setProxy(QNetworkProxy::NoProxy);
+    // 2026-11-13 模型级代理：m_upProxy 为 HttpProxy 时（条目勾「使用代理」且全局
+    //   代理生效，runner 传入）经 HTTP CONNECT 隧道过代理连网关；NoProxy = 保持
+    //   旧直连语义。NO_PROXY 语义在 socket 侧显式控制，不受系统代理影响。
+    pUp->setProxy(m_upProxy);
     a_pConn->pUp = pUp;
     const QString sHost = m_urlTarget.host();
     const quint16 uPort = m_urlTarget.port(80);

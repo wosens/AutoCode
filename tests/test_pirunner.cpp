@@ -15,6 +15,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTextStream>
@@ -339,6 +341,70 @@ int main(int argc, char* argv[]) {
         Check(sFinMsg.contains(QStringLiteral("No conversation found")),
               QStringLiteral("重拉后的失败仍应带真因（stub 二次报错），实际：%1")
                   .arg(sFinMsg.left(120)));
+        CClaudeRunner::SetClaudeCmd(QStringLiteral("claude"));   // 复位全局静态
+    }
+
+    // —— 7b. 2026-11-20 Claude 悬空 resume 自愈第二形态（HarnessAgent「排查崩溃原因」
+    //   助手实录）：档内 sid 是网关侧会话锚（数字号，HarnessGateway 宿主写入），CLI
+    //   2.1.325 在参数校验期即拒（「requires a valid session ID … is not a UUID」，
+    //   与旧文案「No conversation found」不同）——旧自愈只认旧文案，直接报失败。
+    //   修复后：新文案同走自愈（剥 --resume 重拉），重拉轮成功收尾。——
+    {
+        const QString sStub = oTmp.path() + QStringLiteral("/claude_stub_rbs.cmd");
+        {
+            QFile fStub(sStub);
+            Check(fStub.open(QIODevice::WriteOnly), QStringLiteral("写 claude stub 失败"));
+            // 首轮（带 --resume）：报 CLI 2.1.325 新文案 + result 错误行后存活 ~5s
+            //   （撞活进程，同 7 的竞态口径）；标记文件区分轮次，重拉轮干净成功。
+            fStub.write(QStringLiteral("@echo off\r\n").toUtf8());
+            fStub.write(QStringLiteral("if exist \"%~dp0rbs.flag\" goto ok\r\n").toUtf8());
+            fStub.write(QStringLiteral("type nul > \"%~dp0rbs.flag\"\r\n").toUtf8());
+            fStub.write(QStringLiteral(
+                "echo Error: --resume requires a valid session ID or session title when used with --print. Provided value \"777189\" is not a UUID and does not match any session title. 1>&2\r\n").toUtf8());
+            fStub.write(QStringLiteral(
+                "echo {\"type\":\"result\",\"subtype\":\"error_during_execution\","
+                "\"is_error\":true,\"result\":\"\","
+                "\"session_id\":\"777189\","
+                "\"total_cost_usd\":0}\r\n").toUtf8());
+            fStub.write(QStringLiteral("ping -n 6 127.0.0.1 >nul\r\n").toUtf8());
+            fStub.write(QStringLiteral("exit /b 1\r\n").toUtf8());
+            fStub.write(QStringLiteral(":ok\r\n").toUtf8());
+            fStub.write(QStringLiteral(
+                "echo {\"type\":\"result\",\"subtype\":\"success\","
+                "\"is_error\":false,\"result\":\"done\","
+                "\"session_id\":\"88888888-8888-8888-8888-888888888888\","
+                "\"total_cost_usd\":0}\r\n").toUtf8());
+            fStub.write(QStringLiteral("exit /b 0\r\n").toUtf8());
+            fStub.close();
+        }
+        CClaudeRunner::SetClaudeCmd(sStub);
+        CClaudeRunner runner;
+        QStringList aInfos;
+        int iFinished = 0;
+        bool bFinOk = false;
+        QString sFinSid;
+        QObject::connect(&runner, &CAgentRunnerBase::sigInfo,
+                         [&](const QString& s) { aInfos << s; });
+        QObject::connect(&runner, &CAgentRunnerBase::sigFinished,
+                         [&](bool ok, const QString&, qint64, qint64, double, const QString& sid) {
+                             ++iFinished;
+                             bFinOk = ok;
+                             sFinSid = sid;
+                             QCoreApplication::exit(0);
+                         });
+        QTimer::singleShot(60000, []() { QCoreApplication::exit(2); });   // 兕底超时
+        runner.StartStage(oTmp.path(), QStringLiteral("继续"), QString(), 30,
+                          QStringLiteral("777189"), false, 0, false);
+        QCoreApplication::exec();
+        const QString sJoined = aInfos.join(QStringLiteral("\n"));
+        Check(iFinished == 1, QStringLiteral("应恰好一次收尾，实际 %1").arg(iFinished));
+        Check(bFinOk, QStringLiteral("剥 --resume 重拉后应成功收尾"));
+        Check(sFinSid == QStringLiteral("88888888-8888-8888-8888-888888888888"),
+              QStringLiteral("成功轮 sid 应为新会话，实际：%1").arg(sFinSid));
+        Check(sJoined.contains(QStringLiteral("网关侧会话锚")),
+              QStringLiteral("新形态应出现对应自愈提示，实际：%1").arg(sJoined.left(200)));
+        Check(sJoined.contains(QStringLiteral("新建会话重发本轮")),
+              QStringLiteral("剥 --resume 的重拉应真实发生"));
         CClaudeRunner::SetClaudeCmd(QStringLiteral("claude"));   // 复位全局静态
     }
 
@@ -669,6 +735,203 @@ if (args.includes('rpc')) {
                 }
                 CPiAgentRunner::SetModelsJsonPathOverrideForTest(QString());
                 CPiAgentRunner::SetPiModels({}, -1);
+            }
+
+            // E. 2026-11-11 宿主保护路由（GitLab 实害回归）：pi 守护扩展的
+            //   extension_ui_request(confirm) 帧经 runner 路由到本实例 ask 弹窗
+            //   （<testexe> --ask --options 允许,拒绝，AUTOCODE_ASK_PIPE 连回测试
+            //   起的假管道），回答「允许」回 confirmed:true、回答「拒绝」回
+            //   confirmed:false；args 注入 --extension（拷真扩展到测试 exe 同级）。
+            {
+                // 扩展占位文件（GuardExtensionPath 命中路径用）：stub pi 不真加载
+                //   扩展，本用例验证的是 runner 的 confirm 路由链与 args 注入；
+                //   真扩展真机链另由 pi 实机冒烟覆盖。
+                const QString sGuardDstDir = QCoreApplication::applicationDirPath()
+                    + QStringLiteral("/pi");
+                QDir().mkpath(sGuardDstDir);
+                const QString sGuardDst = sGuardDstDir
+                    + QStringLiteral("/autocode-guard.ts");
+                {
+                    QFile fG(sGuardDst);
+                    Check(fG.open(QIODevice::WriteOnly),
+                          QStringLiteral("写测试占位扩展失败"));
+                    fG.write("export default () => {};\n");
+                    fG.close();
+                }
+
+                // stub ask 可执行：bat 转发到 node 脚本（stdout UTF-8 直出答案，无
+                //   cmd 编码链；参数 %* 透传回写日志验证 --options 传递）。runner 只看
+                //   退出码+stdout 翻译 confirmed。注：不能用测试 exe 自身当 ask（其
+                //   main 无 --ask 分派，会递归跑整套测试永不退出——本轮实锤事故）。
+                const QString sAskBat = oTmp.path() + QStringLiteral("/stub_ask.bat");
+                const QString sAskJs = oTmp.path() + QStringLiteral("/stub_ask.js");
+                const QString sAskArgsLog = oTmp.path() + QStringLiteral("/ask_args.log");
+                {
+                    QFile fBat(sAskBat);
+                    Check(fBat.open(QIODevice::WriteOnly),
+                          QStringLiteral("写 stub ask.bat 失败"));
+                    fBat.write("@echo off\r\nnode \"%~dp0stub_ask.js\" %*\r\n");
+                    fBat.close();
+                    QFile fJs(sAskJs);
+                    Check(fJs.open(QIODevice::WriteOnly),
+                          QStringLiteral("写 stub ask.js 失败"));
+                    // 参数透传回写日志 + stdout 按 AC_ANSWER 环境变量（UTF-8 安全）。
+                    fJs.write("const fs=require('fs');\n"
+                              "fs.appendFileSync(process.env.AC_ARGS_LOG,"
+                              " process.argv.slice(2).join(' ')+'\\n');\n"
+                              // 答案经文件传递（qputenv 中文值经环境块编码链损坏——
+                              //   UTF-8 字节被按 ACP 转宽字符，勿回退环境变量）。
+                              "try{process.stdout.write("
+                              "fs.readFileSync(__dirname+'/ac_answer.txt','utf8'));}"
+                              "catch(e){}\n"
+                              "process.exit(0);\n");
+                    fJs.close();
+                }
+                CPiAgentRunner::SetAskExePathOverrideForTest(sAskBat);
+
+                const QString sRoot = oTmp.path() + QStringLiteral("/guard_root");
+                const QString sDist = sRoot
+                    + QStringLiteral("/pi/packages/coding-agent/dist");
+                QDir().mkpath(sDist + QStringLiteral("/modes/rpc"));
+                const QString sCliJs = sDist + QStringLiteral("/cli.js");
+                const QString sMark = sDist + QStringLiteral("/modes/rpc/rpc-mode.js");
+                const QString sStubJs = QStringLiteral(R"PISTUB(#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+fs.writeFileSync(__dirname + '/rpc_argv.txt', args.join('\n'));
+const out = o => process.stdout.write(JSON.stringify(o) + '\n');
+let buf = '';
+let prompted = false;
+const finish = () => {
+  out({type: 'queue_update', steering: [], followUp: []});
+  out({type: 'message_end', message: {role: 'assistant', stopReason: 'stop',
+    model: 'stub-glm', usage: {input: 10, output: 5, cacheRead: 0, cacheWrite: 0},
+    content: [{type: 'text', text: '守护轮完成'}]}});
+  out({type: 'turn_end'});
+  out({type: 'agent_end', messages: [], willRetry: false});
+  out({type: 'agent_settled'});
+};
+process.stdin.on('data', d => {
+  buf += d.toString();
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i); buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    let c; try { c = JSON.parse(line); } catch { continue; }
+    if (c.type === 'get_state') {
+      out({id: c.id, type: 'response', command: 'get_state', success: true,
+           data: {sessionId: 'guard-sid-0001', isStreaming: prompted}});
+    } else if (c.type === 'prompt') {
+      prompted = true;
+      out({id: c.id, type: 'response', command: 'prompt', success: true});
+      out({type: 'agent_start'});
+      out({type: 'turn_start'});
+      // 宿主保护 confirm 请求（扩展经 RPC 发出的形态）：等 extension_ui_response。
+      out({type: 'extension_ui_request', id: 'ui-req-1', method: 'confirm',
+           title: '⚠ 助手请求终止 AutoCode 进程',
+           message: '检测原因：命令目标包含 AutoCode 宿主进程'});
+    } else if (c.type === 'extension_ui_response') {
+      fs.writeFileSync(__dirname + '/guard_resp.txt', JSON.stringify(c));
+      if (prompted) finish();
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+process.stdin.resume();
+)PISTUB");
+                {
+                    QFile fCli(sCliJs);
+                    Check(fCli.open(QIODevice::WriteOnly),
+                          QStringLiteral("写 guard stub cli.js 失败"));
+                    fCli.write(sStubJs.toUtf8());
+                    fCli.close();
+                }
+                {
+                    QFile fMark(sMark);
+                    fMark.open(QIODevice::WriteOnly);
+                    fMark.write("// marker\n");
+                    fMark.close();
+                }
+                CPiAgentRunner::SetPiRootPath(sRoot);
+                CPiAgentRunner::SetPiNodePath(QString());
+                CPiAgentRunner::ResetRpcCapCacheForTest();
+                Check(CPiAgentRunner::RpcCapable(),
+                      QStringLiteral("guard 沙箱树 RpcCapable 应为 true"));
+
+                auto fnRunGuardRound = [&](const QString& a_sAnswer,
+                                           const QString& a_sTag) {
+                    // 答案经文件传给 stub ask.js（UTF-8 干净；环境变量中文值会
+                    //   经 ACP 转码损坏——qputenv 实锤，勿回退）。
+                    {
+                        QFile fAns(oTmp.path() + QStringLiteral("/ac_answer.txt"));
+                        fAns.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                        fAns.write(a_sAnswer.toUtf8());
+                        fAns.close();
+                    }
+                    qputenv("AC_ARGS_LOG", sAskArgsLog.toUtf8());
+                    QFile::remove(sAskArgsLog);
+                    QFile::remove(sDist + QStringLiteral("/guard_resp.txt"));
+                    QFile::remove(sDist + QStringLiteral("/rpc_argv.txt"));
+                    CPiAgentRunner runner;
+                    int iFin = 0;
+                    bool bOk = false;
+                    QString sMsg;
+                    QObject::connect(&runner, &CAgentRunnerBase::sigFinished,
+                                     [&](bool ok, const QString& msg, qint64, qint64,
+                                        double, const QString&) {
+                        ++iFin;
+                        bOk = ok;
+                        sMsg = msg;
+                        QCoreApplication::exit(0);
+                    });
+                    QTimer::singleShot(60000, []() { QCoreApplication::exit(2); });
+                    runner.StartStage(oTmp.path(), QStringLiteral("宿主保护测试")
+                                      + QStringLiteral("(") + a_sTag + QStringLiteral(")"),
+                                      QString(), 30, QString(), false, 0, false);
+                    QCoreApplication::exec();
+                    Check(iFin == 1 && bOk,
+                          QStringLiteral("守护轮应正常收尾（%1，iFin=%2）")
+                              .arg(a_sTag).arg(iFin));
+                    QFile fResp(sDist + QStringLiteral("/guard_resp.txt"));
+                    Check(fResp.open(QIODevice::ReadOnly),
+                          QStringLiteral("stub 应收到 extension_ui_response（%1）")
+                              .arg(a_sTag));
+                    const QString sResp = QString::fromUtf8(fResp.readAll());
+                    fResp.close();
+                    Check(sResp.contains(QStringLiteral("\"confirmed\":")
+                                             + (a_sAnswer == QStringLiteral("允许")
+                                                    ? QStringLiteral("true")
+                                                    : QStringLiteral("false"))),
+                          QStringLiteral("confirm 答复应精确传递（%1，resp=%2）")
+                              .arg(a_sTag, sResp.left(120)));
+                    QFile fArgv(sDist + QStringLiteral("/rpc_argv.txt"));
+                    const QString sArgv = fArgv.open(QIODevice::ReadOnly)
+                        ? QString::fromUtf8(fArgv.readAll()) : QString();
+                    fArgv.close();
+                    Check(sArgv.contains(QStringLiteral("--extension"))
+                              && sArgv.contains(QStringLiteral("autocode-guard.ts")),
+                          QStringLiteral("args 应注入守护扩展路径（%1）").arg(a_sTag));
+                    QFile fArgs(sAskArgsLog);
+                    const QString sAskArgs = fArgs.open(QIODevice::ReadOnly)
+                        ? QString::fromUtf8(fArgs.readAll()) : QString();
+                    fArgs.close();
+                    Check(sAskArgs.contains(QStringLiteral("--options"))
+                              && sAskArgs.contains(QStringLiteral("300")),
+                          QStringLiteral("ask 子进程应收到超时与选项参数（%1，args=%2）")
+                              .arg(a_sTag, sAskArgs.left(120)));
+                };
+                fnRunGuardRound(QStringLiteral("允许"), QStringLiteral("放行轮"));
+                fnRunGuardRound(QStringLiteral("拒绝"), QStringLiteral("拦截轮"));
+
+                // 清场：沙箱静态复位 + 测试注入复位 + 测试 exe 同级扩展副本删除
+                //   （避免残留影响主部署/其它用例）。
+                qunsetenv("AC_ARGS_LOG");
+                CPiAgentRunner::SetAskExePathOverrideForTest(QString());
+                QFile::remove(sGuardDst);
+                QDir(sGuardDstDir).removeRecursively();
+                CPiAgentRunner::SetPiRootPath(sRealRoot);
+                CPiAgentRunner::SetPiNodePath(sRealNode);
+                CPiAgentRunner::ResetRpcCapCacheForTest();
             }
 
             // 复位全局静态（后续用例/真实进程不受沙箱影响）。

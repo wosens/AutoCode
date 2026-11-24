@@ -86,6 +86,7 @@ private slots:
     void OnEditFilters();                       // 编辑过滤档案（弹窗，可增/删/改）
     void OnFilesContextMenu(const QPoint& a_pt);   // 选择/取消选择/开始审查
     void OnFindingsContextMenu(const QPoint& a_pt);// 全选/取消全选（发现行复选框）
+    void ApplySevFilter();   // 2026-11-10 级别筛选：按 高/中/低 勾选态刷发现行可见性
 
 private:
     void BuildUi();
@@ -155,6 +156,9 @@ private:
     CReviewSpinner* m_pSpin    = nullptr;   // 2026-10-02 审查中转圈指示器（状态行首）
     QLabel*      m_pLblStatus  = nullptr;
     QProgressBar* m_pProgress  = nullptr;
+    // 2026-11-10 级别筛选组（进度控件前面同行）：高/中/低，缺省全勾；点击即刷新
+    //   发现表可见性（隐藏行保留勾选态，不计入标题计数/不带走修复）。
+    QCheckBox*   m_apChkSev[3] = { nullptr, nullptr, nullptr };
     QTreeWidget* m_pTree       = nullptr;
     QPushButton* m_pBtnStart   = nullptr;
     QPushButton* m_pBtnStop    = nullptr;

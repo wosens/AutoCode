@@ -58,6 +58,7 @@ public:
                       QWidget* a_pParent = nullptr,
                       const FCfgPath& a_fnCfgPath = FCfgPath(),
                       const FRemoveProject& a_fnRemove = FRemoveProject());
+    ~CRecentChipsPanel();   // 带应用级覆盖光标销毁时配对复位（防 ↔ 残留）
 
     // 刷新数据（菜单 aboutToShow 时调用，MRU 顺序；计数缺失按 1）。
     void Refresh(const QStringList& a_aPaths, const QList<int>& a_aOpens);

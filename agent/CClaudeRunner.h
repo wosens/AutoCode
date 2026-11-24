@@ -206,6 +206,8 @@ private:
     QString    m_sDiagModelSrc;
     QString    m_sDiagBase;          // 2026.10.11 注入条目 BASE_URL（鉴权/连接失败时本机直探网关用）
     QString    m_sDiagModel;         // 2026.10.11 注入条目模型名（直探 body 用，保持与真实请求同源）
+    QString    m_sDiagProxyUrl;      // 2026-11-13 本轮生效 LLM 代理 URL（空=直连；直探 node
+                                     //   进程同源注入，保「claude 能通而 node 不能」对比语义）
     bool       m_bAuthDiagDone = false;
     qint64     m_iProbeT0 = 0;                // 2026.10.11 网关直探计时锚
     bool       m_bProbeLargeSent = false;     // 2026.10.11 大包（77KB）探测已发（小包结束后级联补发；Reset 清）

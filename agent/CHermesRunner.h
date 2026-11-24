@@ -83,6 +83,8 @@ public:
     //   completions 发请求 → 网关 404「Route /claude/chat/completions not found」
     //   → 重试 3 次退出 code 2（他机 GLM-5.3 实录）。
     static void    SetHermesApi(const QString& a_sApi);
+    // 2026-11-13 条目级代理开关（固定路由快照；对话级覆盖优先实例槽 pOv->bUseProxy）。
+    static void    SetHermesModelUseProxy(bool a_b);
     static QString HermesApi();
     // 激活模型条目的 contextWindow/maxTokens 回填（设置页/启动路径传入）；
     //   写 ~/.hermes 前经 qMin 钳位（kHermesMaxTokCap/kHermesCtxCap 单点收口）。

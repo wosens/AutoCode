@@ -58,6 +58,45 @@ static void JanitorKillLog(DWORD a_dwTargetPid, const QString& a_sImg, DWORD a_d
     fLog.write(sLine.toUtf8());
 }
 
+// 2026-11-20 收纳审计日志（与 janitor_kills.log 同目录同风格）：每笔窗口入册
+//   （自动/代启动/续收纳/手动）记一行——收纳无声，用户看到窗口消失时可回溯
+//   「收了谁、凭什么」；同名 exe 多实例（用户自开的 vs Agent 测试构建）靠
+//   img 全路径 + pid 区分（MPlatform_QT.exe 三副本并存实测）。写失败静默
+//   （审计不得反噬收纳主流程）。
+static void GhostCaptureLog(DWORD a_dwPid, const QString& a_sImg, const QString& a_sTitle,
+                            quintptr a_uHwnd, const QString& a_sWhy)
+{
+    const QString sDir = QCoreApplication::applicationDirPath() + QStringLiteral("/sandbox");
+    QDir().mkpath(sDir);
+    QFile fLog(sDir + QStringLiteral("/ghost_captures.log"));
+    if (!fLog.open(QIODevice::WriteOnly | QIODevice::Append)) {
+        return;
+    }
+    const QString sLine = QStringLiteral("[%1] pid=%2 hwnd=0x%3 img=%4 title=\"%5\" why=%6\r\n")
+        .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")))
+        .arg(a_dwPid)
+        .arg(a_uHwnd, 0, 16)
+        .arg(a_sImg.isEmpty() ? QStringLiteral("?") : a_sImg)
+        .arg(a_sTitle)
+        .arg(a_sWhy);
+    fLog.write(sLine.toUtf8());
+}
+
+// 2026-11-20 收纳来源中文短名（对话框「来源」列与审计日志共用）。
+QString CSandboxManager::GhostReasonText(int a_eReason)
+{
+    switch (a_eReason) {
+        case kGhostTree:    return QStringLiteral("Agent进程树");
+        case kGhostLaunch:  return QStringLiteral("沙箱代启动");
+        case kGhostBorn:    return QStringLiteral("出生登记");
+        case kGhostProject: return QStringLiteral("工程产物");
+        case kGhostTemp:    return QStringLiteral("临时产物");
+        case kGhostReadopt: return QStringLiteral("续收纳");
+        case kGhostManual:  return QStringLiteral("手动");
+        default:            return QStringLiteral("?");
+    }
+}
+
 class CSbxHookThread : public QThread {
 public:
     using QThread::QThread;
@@ -198,13 +237,144 @@ QMutex& CSandboxManager::UserRootsMtx() {
     return s_oMtx;
 }
 
+// 2026.11.10 用户链持久化：登记根创建时刻（与 UserRoots 平行同键）+ 退出根历史。
+//   实害链：双击 bat/启动器型 exe → 中转进程退出 → 豁免除名 → 链失去豁免 →
+//   后代被 OnBirthScan 误登记 Agent 出生进程（janitor/退出清理误杀，日志实锤
+//   wpscloudsvr.exe、code.exe、adb.exe）或被 ConsiderWindow 收纳隐形。历史表让
+//   链上 (pid,created) 在根退出后仍可识别为用户链。
+QHash<DWORD, qint64>& CSandboxManager::UserRootCreated() {
+    static QHash<DWORD, qint64> s_oCreated;
+    return s_oCreated;
+}
+
+QList<QPair<DWORD, qint64>>& CSandboxManager::UserChainHist() {
+    static QList<QPair<DWORD, qint64>> s_aHist;
+    return s_aHist;
+}
+
+QMutex& CSandboxManager::UserChainMtx() {
+    static QMutex s_oMtx;
+    return s_oMtx;
+}
+
+namespace {
+// pid→创建时刻（Unix ms，与 sbx::BuildParentMap 同口径；拿不到记 0）。
+qint64 PidCreateMs(HANDLE a_hProc) {
+    if (a_hProc == nullptr) {
+        return 0;
+    }
+    FILETIME ftC = {}, ftX = {}, ftK = {}, ftU = {};
+    if (!GetProcessTimes(a_hProc, &ftC, &ftX, &ftK, &ftU)) {
+        return 0;
+    }
+    LARGE_INTEGER li;
+    li.HighPart = ftC.dwHighDateTime;
+    li.LowPart = ftC.dwLowDateTime;
+    return (li.QuadPart - 116444736000000000LL) / 10000;
+}
+constexpr int kUserChainHistMax = 128;   // 历史表 FIFO 上限（老条目即弃）
+}   // namespace
+
+void CSandboxManager::SnapshotUserChains(QList<QPair<DWORD, qint64>>* a_pRoots,
+                                         QList<QPair<DWORD, qint64>>* a_pHist) {
+    // 锁序 UserRootsMtx → UserChainMtx（与 ConsiderWindow 豁免块一致）。
+    QMutexLocker oL(&UserRootsMtx());
+    if (a_pRoots != nullptr) {
+        a_pRoots->clear();
+        const QHash<DWORD, qint64>& oCreated = UserRootCreated();
+        for (const auto& pr : std::as_const(UserRoots())) {
+            a_pRoots->append({pr.first, oCreated.value(pr.first, 0)});
+        }
+    }
+    if (a_pHist != nullptr) {
+        QMutexLocker oH(&UserChainMtx());
+        *a_pHist = UserChainHist();
+    }
+}
+
+bool CSandboxManager::UserChainHitInMaps(
+        DWORD a_dwPid, const QList<QPair<DWORD, qint64>>& a_aRoots,
+        const QList<QPair<DWORD, qint64>>& a_aHist,
+        const QHash<DWORD, DWORD>& a_oMap,
+        const QHash<DWORD, qint64>& a_oCreated) {
+    if (a_dwPid == 0) {
+        return false;
+    }
+    // 链上任一跳命中用户根（活/史）：pid 相等且创建时刻相等；created 任一端为 0
+    //   （保护进程/快照缺失）退化为仅 pid 匹配——方向保守（少杀少收，误放 Agent
+    //   程序可显式 add 补收），绝不因信息缺失把用户链判成 Agent 链。
+    const auto fnHit = [&a_aRoots, &a_aHist](DWORD a_dwCur, qint64 a_iMs) {
+        for (const auto& pr : a_aRoots) {
+            if (pr.first == a_dwCur && (a_iMs == 0 || pr.second == 0
+                                        || pr.second == a_iMs)) {
+                return true;
+            }
+        }
+        for (const auto& pr : a_aHist) {
+            if (pr.first == a_dwCur && (a_iMs == 0 || pr.second == 0
+                                        || pr.second == a_iMs)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const DWORD dwSelf = GetCurrentProcessId();
+    DWORD dwCur = a_dwPid;
+    qint64 iCurMs = a_oCreated.value(dwCur, 0);
+    for (int i = 0; i < 64 && dwCur != 0 && dwCur != dwSelf; ++i) {   // 防环上限
+        if (fnHit(dwCur, iCurMs)) {
+            return true;
+        }
+        const DWORD dwNext = a_oMap.value(dwCur, 0);
+        if (dwNext == 0) {
+            break;
+        }
+        dwCur = dwNext;
+        iCurMs = a_oCreated.value(dwCur, 0);
+    }
+    return fnHit(dwCur, iCurMs);
+}
+
+bool CSandboxManager::IsUserChainPid(DWORD a_dwPid) {
+    // 自取锁短临界区：先快照用户根（UserRootsMtx → UserChainMtx），再现拍进程
+    //   快照（静态方法无实例状态；开销毫秒级，仅击杀前复核/排查用，非热路径）。
+    QList<QPair<DWORD, qint64>> aRoots, aHist;
+    SnapshotUserChains(&aRoots, &aHist);
+    QHash<DWORD, DWORD> oMap;
+    QHash<DWORD, qint64> oCreated;
+    sbx::BuildParentMap(oMap, oCreated);
+    return UserChainHitInMaps(a_dwPid, aRoots, aHist, oMap, oCreated);
+}
+
 void CSandboxManager::PruneUserRoots() {
     // 调用方持 UserRootsMtx（ConsiderWindow）。句柄已信号 = 进程已退：关句柄除名。
     //   nullptr 句柄 = 无生命周期跟踪（测试/无句柄登记）＝永久豁免，不除名。
+    //   2026.11.10 除名时 (pid,created) 移入历史表（用户链持久化）：中转进程退出
+    //   后其链上后代（bat 内程序/启动器拉起的主进程）仍可识别为用户链，防误登记
+    //   Agent 出生进程（误杀实害见 UserRootCreated 注）。
     auto& aRoots = UserRoots();
     for (int i = aRoots.size() - 1; i >= 0; --i) {
         const HANDLE h = aRoots.at(i).second;
         if (h != nullptr && WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+            const qint64 iMs = UserRootCreated().take(aRoots.at(i).first);
+            if (iMs > 0) {
+                QMutexLocker oH(&UserChainMtx());
+                auto& aHist = UserChainHist();
+                // 同 (pid,created) 去重（重复登记同 pid 场景）。
+                bool bDup = false;
+                for (const auto& pr : aHist) {
+                    if (pr.first == aRoots.at(i).first && pr.second == iMs) {
+                        bDup = true;
+                        break;
+                    }
+                }
+                if (!bDup) {
+                    aHist.append({aRoots.at(i).first, iMs});
+                    while (aHist.size() > kUserChainHistMax) {
+                        aHist.removeFirst();   // FIFO：老条目即弃
+                    }
+                }
+            }
             CloseHandle(h);
             aRoots.removeAt(i);
         }
@@ -221,6 +391,8 @@ void CSandboxManager::RegisterUserRoot(DWORD a_dwPid, HANDLE a_hProc) {
     }
     {
         QMutexLocker oL(&UserRootsMtx());
+        // 2026.11.10 登记时记录创建时刻（用户链判定用；句柄尚活必可取）。
+        UserRootCreated().insert(a_dwPid, PidCreateMs(a_hProc));
         for (const auto& pr : std::as_const(UserRoots())) {
             if (pr.first == a_dwPid) {
                 if (a_hProc != nullptr) {
@@ -240,6 +412,11 @@ void CSandboxManager::RegisterUserRoot(DWORD a_dwPid, HANDLE a_hProc) {
 
 void CSandboxManager::ClearUserRoots() {
     QMutexLocker oL(&UserRootsMtx());
+    {
+        QMutexLocker oH(&UserChainMtx());
+        UserChainHist().clear();       // 测试隔离：历史一并清（防用例互染）
+    }
+    UserRootCreated().clear();
     for (const auto& pr : std::as_const(UserRoots())) {
         if (pr.second != nullptr) {
             CloseHandle(pr.second);
@@ -392,7 +569,7 @@ void CSandboxManager::ReadoptProjectWindows() {
             // 崩溃/强杀残留（收纳者已死）：保持隐形逻辑——工程内续收纳入册供
             //   Agent 接续操控；工程外还原可见由用户处置。
             if (bInProject) {
-                GhostAndTrack(h);   // 在册查重幂等（见 GhostAndTrack 头部）
+                GhostAndTrack(h, kGhostReadopt);   // 在册查重幂等（见 GhostAndTrack 头部）
             } else {
                 sbx::RestoreWindow(h);
             }
@@ -400,7 +577,7 @@ void CSandboxManager::ReadoptProjectWindows() {
                    && (dwNow - sbx::AdoptMarkTick(h)) < kAdoptFreshMs) {
             // 可见 + 带标记 + 刚还原不久 + 工程内 = Agent 会话还在继续（实例重启
             //   间隙通常几十秒）→ 续收纳重新隐形。
-            GhostAndTrack(h);
+            GhostAndTrack(h, kGhostReadopt);
         } else {
             // 超龄标记 / 工程外：Agent 早不再测它（用户可能在用）→ 清标记恢复
             //   常态，不再自动收走。此前无时效版本会把用户正在用的工程内软件
@@ -466,16 +643,34 @@ void CSandboxManager::Shutdown() {
         aBornPids = m_aAgentBorn.keys();
         m_aAgentBorn.clear();   // 重启后旧登记不可信（进程树已换）
         m_aBornRoot.clear();
+        m_aAgentBornExited.clear();   // 2026-11-19 过期册同理不可信，一并清
         m_aSeenPids.clear();
     }
     // 2026-10-26 退出兑底清理：AutoCode 退出 = 全部 Agent 已停，出生登记中
     //   仍存活的被测/拉起进程（pwsh 断链脱管的记事本、测试实例等）一并终结
     //   （KillProcTree 只能杀 runner 树，pwsh 秒退后的孙子管不到——QuickTool
     //   实测记事本残留即此形态）。用户自己开的程序从未入册，不受影响。
+    //   2026.11.10 击杀前用户链终审（实害根治）：历史口径上线前误入册的用户
+    //   中转链（wpscloudsvr.exe、code.exe 实锤）在此被杀——用户报告「关闭
+    //   AutoCode 时程序自动消失」。命中用户链（活/史）即除名不杀。
+    QList<QPair<DWORD, qint64>> aUserRootsExit, aUserHistExit;
+    SnapshotUserChains(&aUserRootsExit, &aUserHistExit);
     for (const DWORD dwPid : aBornPids) {
         // 2026-10-28 双保险：绝不自缴/绝不杀 AutoCode 自家进程（同 janitor，静默退出根修）
         if (dwPid == GetCurrentProcessId()) {
             continue;
+        }
+        {
+            QMutexLocker oMap(&m_mtxPidMap);
+            if (UserChainHitInMaps(dwPid, aUserRootsExit, aUserHistExit,
+                                   m_oParentMap, m_oParentCreated)) {
+                JanitorKillLog(dwPid, sbx::ExePathOfPid(dwPid), 0,
+                               QStringLiteral("skip-user-chain"));
+                QMutexLocker oL(&m_mtxBorn);
+                m_aAgentBorn.remove(dwPid);
+                m_aBornRoot.remove(dwPid);
+                continue;
+            }
         }
         const QString sImg = sbx::ExePathOfPid(dwPid);
         // 只匹配镜像文件名（同 janitor，防全路径误豁免）
@@ -600,6 +795,9 @@ DWORD CSandboxManager::ParentOfPid(DWORD a_dwPid) const {
     return m_oParentMap.value(a_dwPid, 0);
 }
 
+// 2026-11-19 断链兑底父归因过期册 TTL（兑底年龄窗口 10 分钟 + 冗余）。
+static constexpr qint64 kAgentBornExitTtlMs = 15LL * 60 * 1000;
+
 // ---------------------------------------------------------------------------
 // 2026-10-26 出生登记（机制见头文件注释）：链活期间发现 Agent 后代新进程。
 //   UI 线程定时器；全量快照 + 差分；登记表跨线程（UI写/钩子读）用 m_mtxBorn。
@@ -612,6 +810,14 @@ void CSandboxManager::OnBirthScan() {
     // janitor 按它判定「这个 Agent 已收工」。
     QHash<DWORD, QPair<qint64, DWORD>> aNewBorn;
     QSet<DWORD> aNow;
+    // 2026.11.10 用户链快照：入 pidMap 锁前取（锁序 UserRootsMtx → UserChainMtx
+    //   → pidMap）。用户 UI 启动链（双击 bat 内的程序/启动器型 exe 的主进程）
+    //   会被 IsDescendantOf 误判为 Agent 后代——此前直接登记 m_aAgentBorn，根退出
+    //   后被 janitor-root-dead 击杀、关闭 AutoCode 时被 shutdown-sweep 击杀
+    //   （日志实锤 wpscloudsvr.exe、code.exe、adb.exe）。链上命中用户根（活/史）
+    //   即不入册。
+    QList<QPair<DWORD, qint64>> aUserRoots, aUserHist;
+    SnapshotUserChains(&aUserRoots, &aUserHist);
     {
         // 2026-10-26 并发写防护：与 TreePid/兑底判定同一 m_mtxPidMap 串行化。
         QMutexLocker oMap(&m_mtxPidMap);
@@ -642,6 +848,12 @@ void CSandboxManager::OnBirthScan() {
             if (!sbx::IsDescendantOf(dwPid, dwSelf, m_oParentMap, m_oParentCreated)) {
                 continue;
             }
+            // 2026.11.10 用户链排除：链上命中用户豁免根（活/史）＝用户 UI 启动的
+            //   中转链，非 Agent 后代，不入出生登记（janitor/退出清理均不杀）。
+            if (UserChainHitInMaps(dwPid, aUserRoots, aUserHist,
+                                   m_oParentMap, m_oParentCreated)) {
+                continue;
+            }
             DWORD dwRoot = dwPid;
             for (int g = 0; g < 32; ++g) {   // 链爬到父==self 的那层即根
                 const DWORD p = m_oParentMap.value(dwRoot, 0);
@@ -659,6 +871,10 @@ void CSandboxManager::OnBirthScan() {
     //   断言后不杀，泄漏成堆；用户明确要求收尾清理）。终结在 born/pidMap 锁外
     //   做（TerminateProcess 可能慢）；终结前比对创建时刻防 pid 复用误杀。
     QList<DWORD> aKill;
+    // 2026.11.10 击杀前用户链复核用快照（锁外取：锁序 UserRootsMtx → UserChainMtx，
+    //   后续判定段内自取 pidMap 短锁，锁序一致）。
+    QList<QPair<DWORD, qint64>> aUserRootsNow, aUserHistNow;
+    SnapshotUserChains(&aUserRootsNow, &aUserHistNow);
     {
         QMutexLocker oL(&m_mtxBorn);
         for (auto it = aNewBorn.constBegin(); it != aNewBorn.constEnd(); ++it) {
@@ -669,6 +885,10 @@ void CSandboxManager::OnBirthScan() {
         for (auto it = m_aAgentBorn.begin(); it != m_aAgentBorn.end();) {
             if (!aNow.contains(it.key())) {
                 // 进程退出（快照消失）→ 除名；pid 复用由创建时刻匹配兑底。
+                //   2026-11-19 除名前转入过期册（15 分钟 TTL）：断链兑底父归因
+                //   需要——Agent 经中间 shell 启动被测程序后 shell 闪退，其
+                //   启动的被测程序仍可归因；用户终端/其他软件启动器查不到。
+                m_aAgentBornExited.insert(it.key(), qMakePair(it.value(), iNowMs));
                 m_aBornRoot.remove(it.key());
                 it = m_aAgentBorn.erase(it);
                 continue;
@@ -679,6 +899,15 @@ void CSandboxManager::OnBirthScan() {
                 aKill.append(it.key());
             }
             ++it;
+        }
+        // 2026-11-19 过期册 TTL 清理：退出逾 15 分钟的登记不再供父归因查询
+        //   （兑底年龄窗口 10 分钟 + 冗余；防过期册无限增长）。
+        for (auto it = m_aAgentBornExited.begin(); it != m_aAgentBornExited.end();) {
+            if (iNowMs - it.value().second > kAgentBornExitTtlMs) {
+                it = m_aAgentBornExited.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
     for (const DWORD dwPid : aKill) {
@@ -700,12 +929,26 @@ void CSandboxManager::OnBirthScan() {
             m_aBornRoot.remove(a_dwPid);
         };
         bool bMatch = false;
+        bool bUserChain = false;   // 2026.11.10 用户链复核（命中则不杀只除名）
         {
             QMutexLocker oMap(&m_mtxPidMap);
             bMatch = (iBornAt != 0) && m_oParentCreated.value(dwPid, 0) == iBornAt;
+            // 2026.11.10 击杀前用户链复核（双保险）：登记可能在历史表口径上线前
+            //   已入册，或根在登记后才被识别——杀前终审，命中用户链即除名不杀。
+            //   复用登记时快照的父表（快照龄 <250ms，链信息可信）。
+            if (bMatch) {
+                bUserChain = UserChainHitInMaps(dwPid, aUserRootsNow, aUserHistNow,
+                                                m_oParentMap, m_oParentCreated);
+            }
         }
         if (!bMatch) {
             fnUnregister(dwPid);   // pid 复用/信息缺失：除名防无限重试
+            continue;
+        }
+        if (bUserChain) {
+            const QString sImgU = sbx::ExePathOfPid(dwPid);
+            JanitorKillLog(dwPid, sImgU, dwRootNow, QStringLiteral("skip-user-chain"));
+            fnUnregister(dwPid);
             continue;
         }
         // 2026-10-28 双保险：绝不自缴；绝不杀 AutoCode 自家进程（误领养链在会话
@@ -759,7 +1002,13 @@ bool CSandboxManager::IsAgentBornPid(DWORD a_dwPid) const {
 
 bool CSandboxManager::IsProjectTestPid(DWORD a_dwPid) {
     // 断链兑底（见 ConsiderWindowImpl 2026-10-14 注）：树外但像「Agent 刚启动的
-    //   被测工程产物」的窗口进程。三重限定压误伤：
+    //   被测工程产物」的窗口进程。五重限定压误伤：
+    //   ⓪ 2026-11-19 Agent 活跃闸（对齐 IsTempArtifactPid 既有口径）：Agent
+    //     空闲期的断链兑底一律关闭——用户自己跑程序不收。
+    //   ④ 2026-11-19 父归因（用户实害：从终端启动工程内宿主 exe 用毕关终端，
+    //     ①②③撞齐被当 Agent 被测产物批量幽灵化）：直接父 pid 必须能归因到
+    //     Agent 出生链（活册/过期册，ParentAgentAttributed）。查不到=父是
+    //     用户终端/其他软件的启动器——其他软件启动的进程窗口永不兑底收纳。
     //   ① 工程根非空且 exe 路径在工程根内（被测程序 = 自研产物，与 2026-10-08
     //     续收纳/显式 add 的工程目录白名单同一哲学）；
     //   ② 进程新建 <10 分钟（用户手动打开的应用多已运行较久；拿不到创建时刻
@@ -772,6 +1021,9 @@ bool CSandboxManager::IsProjectTestPid(DWORD a_dwPid) {
     //     HarnessAgent.exe 被误幽灵化（窗口 alpha=1+点击穿透+无任务栏，「消失」
     //     但进程存活，实测 ex=0x80801A0）——收紧为父活即拒（IsParentAlive，
     //     按「父 pid 仍是快照表键」判活，见 CSandboxCore.h 注）。
+    if (!g_bSbxAgentActive.load(std::memory_order_relaxed)) {
+        return false;   // ⓪ Agent 空闲期永不兑底（用户自己跑程序不收）
+    }
     if (m_sProjRoot.isEmpty() || a_dwPid == 0) {
         return false;
     }
@@ -801,8 +1053,39 @@ bool CSandboxManager::IsProjectTestPid(DWORD a_dwPid) {
     if (iCreated <= 0) {
         return false;   // 创建时刻不可得：保守不兑底
     }
+    if (!ParentAgentAttributed(m_oParentMap.value(a_dwPid, 0), iCreated)) {
+        return false;   // ④ 父不可归因：用户终端/其他软件启动器，永不兑底
+    }
     const qint64 iAgeMs = QDateTime::currentMSecsSinceEpoch() - iCreated;
     return iAgeMs >= 0 && iAgeMs < 10LL * 60 * 1000;
+}
+
+bool CSandboxManager::ParentAgentAttributed(DWORD a_dwParentPid,
+                                            qint64 a_iChildCreatedMs) const {
+    // 2026-11-19 断链兑底父归因（用户实害：从终端启动工程内宿主 exe 被误收纳）：
+    //   兑底不再靠「工程内+父死」猜测——直接父 pid 必须在 Agent 出生链上找得到：
+    //   活册 m_aAgentBorn（防御性：父活实际到不了兑底），或过期册
+    //   m_aAgentBornExited（Agent 经中间 shell 启动被测程序、shell 执行完即退
+    //   ——除名时转入过期册，闪退后其被测程序仍可归因，Compositer 链不回归）。
+    //   查不到=父是用户终端/其他软件的启动器（从不在册）→拒绝。
+    //   a_iChildCreatedMs>0 时校验登记出生时刻不晚于子创建（pid 复用弱防护：
+    //   复用极端场景最坏回到旧口径，不劣于现状）。锁序：调用方持 m_mtxPidMap，
+    //   此处拿 m_mtxBorn（恒为 pidMap→born，绝不反向嵌套）。
+    if (a_dwParentPid == 0) {
+        return false;   // 父 pid 不可得（表陈旧等）：不可归因
+    }
+    QMutexLocker oL(&m_mtxBorn);
+    if (m_aAgentBorn.contains(a_dwParentPid)) {
+        return true;
+    }
+    const auto it = m_aAgentBornExited.constFind(a_dwParentPid);
+    if (it == m_aAgentBornExited.constEnd()) {
+        return false;
+    }
+    if (a_iChildCreatedMs > 0 && it.value().first > a_iChildCreatedMs) {
+        return false;   // 登记时刻晚于子创建：pid 复用嫌疑，不可归因
+    }
+    return true;
 }
 
 // 2026-11-02 %TEMP% 产物兑底（实现见头文件注释；QuickTool 实害链收口）。
@@ -927,36 +1210,55 @@ bool CSandboxManager::ConsiderWindowImpl(HWND a_hWnd, bool a_bFinal) {
     //   兑底另须父已死（断链）——父活着=用户经 QuickTool/explorer 等任意启动器
     //   主动打开，不兑底（IsProjectTestPid 条件③，修 QuickTool 打开工程产物被
     //   误幽灵化）。
-    bool bProjFallback = false;
-    if (!TreePid(dwPid)) {
-        bProjFallback = IsProjectTestPid(dwPid);
-        if (!bProjFallback) {
-            // 2026-10-26 出生登记兑底：Agent 把被测 exe 拷到工程外（%TEMP%）
-            //   启动、中间 shell 退出断链——两道判定全破的场景，链活期间已登记
-            //   （OnBirthScan）则收纳（与树内同零宽限直收：链在出生时验证过，
-            //   用户豁免登记不涉及 Agent 后代）。
-            if (!IsAgentBornPid(dwPid)) {
-                // 2026-11-02 %TEMP% 产物兑底（四道闸收口）：出生登记漏逮
-                //   （中间人秒退 <250ms）且 exe 在临时目录——Agent 拷 exe 到
-                //   %TEMP%/~Temperary 启动的最后盲区（QuickTool 实害链终点）。
-                if (!IsTempArtifactPid(dwPid)) {
-                    return false;
-                }
-            }
-        }
+    // 2026-11-20 收纳来源判定（判定顺序/语义与旧实现完全一致，仅额外记录凭何收纳）：
+    //   手工根（sandbox launch）→ Agent 进程树 → 工程产物兑底 → 出生登记 →
+    //   临时产物。eReason 随条目入册并在审计日志/对话框公示——用户看到窗口消失
+    //   时一眼确认被收的是谁（同名 exe 多实例靠全路径+pid 区分）。
+    int eReason = kGhostManual;
+    if (m_aManualRoots.contains(dwPid)) {
+        eReason = kGhostLaunch;   // sandbox launch：主进程亲自 CreateProcess 的手工根
+    } else if (TreePid(dwPid)) {
+        eReason = kGhostTree;
+    } else if (IsProjectTestPid(dwPid)) {
+        // 2026-10-14 断链兑底（条件详见上方长注）：工程内+断链+新建+父归因 Agent。
+        eReason = kGhostProject;
+    } else if (IsAgentBornPid(dwPid)) {
+        // 2026-10-26 出生登记兑底：Agent 把被测 exe 拷到工程外（%TEMP%）启动、
+        //   中间 shell 退出断链——链活期间已登记（OnBirthScan）则收纳（与树内
+        //   同零宽限直收：链在出生时验证过，用户豁免登记不涉及 Agent 后代）。
+        eReason = kGhostBorn;
+    } else if (IsTempArtifactPid(dwPid)) {
+        // 2026-11-02 %TEMP% 产物兑底（四道闸收口）：出生登记漏逮（中间人秒退
+        //   <250ms）且 exe 在临时目录——Agent 拷 exe 到 %TEMP%/~Temperary
+        //   启动的最后盲区（QuickTool 实害链终点）。
+        eReason = kGhostTemp;
+    } else {
+        return false;
     }
+    const bool bProjFallback = (eReason == kGhostProject);
     // 2026.09.26 用户启动豁免（TreePid 之后判定，复用刚刷新的父表）：命中登记根
     //   （自身或其子进程）不收纳——用户在 UI 主动打开的程序要自己用，不是 Agent
     //   的被测对象；幽灵化会让窗口凭空消失，录像还可能（本机硬编缺陷）崩进程。
+    //   2026.11.10 用户链持久化豁免：中转根（启动器/cmd）退出后链仍可识别
+    //   （历史表）——豁免不再随根退出失效，修「用户程序启动后窗口自动隐形」。
     {
         QMutexLocker oL(&UserRootsMtx());
         PruneUserRoots();
+        QList<QPair<DWORD, qint64>> aHist;
+        {
+            QMutexLocker oH(&UserChainMtx());
+            aHist = UserChainHist();
+        }
         QMutexLocker oMap(&m_mtxPidMap);   // 2026-10-26 并发写防护（锁序：born内层）
         for (const auto& pr : std::as_const(UserRoots())) {
             if (dwPid == pr.first
                 || sbx::IsDescendantOf(dwPid, pr.first, m_oParentMap, m_oParentCreated)) {
                 return false;
             }
+        }
+        if (UserChainHitInMaps(dwPid, QList<QPair<DWORD, qint64>>(), aHist,
+                               m_oParentMap, m_oParentCreated)) {
+            return false;   // 中转根已退：历史表链识别兜底（活表判定已在上循环）
         }
     }
     if (sbx::IsSystemHostPid(dwPid)) {
@@ -997,11 +1299,11 @@ bool CSandboxManager::ConsiderWindowImpl(HWND a_hWnd, bool a_bFinal) {
         }
         return false;   // 宽限中，尚未收纳
     }
-    GhostAndTrack(a_hWnd);
+    GhostAndTrack(a_hWnd, eReason);
     return true;
 }
 
-void CSandboxManager::GhostAndTrack(HWND a_hWnd) {
+void CSandboxManager::GhostAndTrack(HWND a_hWnd, int a_eReason) {
     // 2026.09.28 返回收纳成败（旧实现 GhostWindow 失败时静默 return 仍建不了条目，
     //   AddWindow 却恒报成功，--sandbox add 误报「已收纳」）。
     // 2026-10-08 已带标记窗口（跨实例残留，ReadoptProjectWindows 续收纳路径）
@@ -1022,6 +1324,7 @@ void CSandboxManager::GhostAndTrack(HWND a_hWnd) {
     st.sExe = sbx::ExePathOfPid(st.dwPid);
     st.sTitle = sbx::WndTitle(a_hWnd);
     st.iGhostAtMs = QDateTime::currentMSecsSinceEpoch();
+    st.eReason = a_eReason;
     if (m_bRecOn && m_stCfg.bEnable) {
         RECT rc = {};
         GetWindowRect(a_hWnd, &rc);
@@ -1031,6 +1334,11 @@ void CSandboxManager::GhostAndTrack(HWND a_hWnd) {
         }
     }
     m_aEntries.append(st);
+    // 2026-11-20 收纳审计（sandbox/ghost_captures.log）：收纳无声，用户看到窗口
+    //   消失时无从得知被收的是谁——每笔入册留痕（全路径+pid 区分同名实例，
+    //   why= 凭何收纳），事后可回溯。与 JanitorKillLog 同风格同目录。
+    GhostCaptureLog(st.dwPid, st.sExe, st.sTitle,
+                    reinterpret_cast<quintptr>(a_hWnd), GhostReasonText(a_eReason));
     RebuildCacheLocked();
     emit sigChanged();
 }
@@ -1075,7 +1383,7 @@ bool CSandboxManager::AddWindow(HWND a_hWnd) {
             return false;   // 树外 + 工程外 + 无标记 = 用户自己的窗口，不收
         }
     }
-    GhostAndTrack(a_hWnd);
+    GhostAndTrack(a_hWnd, kGhostManual);
     // 2026.09.28 收纳成败以在册为准：GhostWindow 失败（改不动样式/已幽灵化等）时
     //   GhostAndTrack 不建条目，不能像旧实现那样恒报成功。
     for (const SEntry& st : std::as_const(m_aEntries)) {
@@ -1194,6 +1502,7 @@ void CSandboxManager::RebuildCacheLocked() {
         stRow.sExe = st.sExe;
         stRow.sTitle = st.sTitle;
         stRow.iGhostAtMs = st.iGhostAtMs;
+        stRow.eReason = st.eReason;
         stRow.sRecPath = st.sRecPath;
         stRow.bRecording = (st.pRec != nullptr);
         aRows.append(stRow);

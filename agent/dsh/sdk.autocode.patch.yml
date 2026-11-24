@@ -64,11 +64,15 @@
 # Persona + global context (legacy agent-spine persona equivalent): task-stage
 # persona via DSH_SYSTEM_PROMPT fallback default, shared global rules
 # (portable CLAUDE.md content) appended via DSH_GLOBAL_CONTEXT. Both env vars
-# are optional; {{model}}/{{cwd}} template variables resolve inside dsh.
+# are optional; {{model}} template variable resolves inside dsh.
+# 2026-11-15 周报工程实害修复：上游 0.2.2-rc.3 起删掉了 {{cwd}} 模板变量
+#   （agent-loop 只注册 provider/model），{{cwd}} 会以
+#   unknown prompt variable 报错炸掉每轮调用——改用 !!js 在组合层求值
+#   （与下方 cordis.yml 同款模式，AutoCode 已注入 DSH_CWD 环境变量）。
 - id: system-prompt
   config:
     personaPrefix: !!js "(process.env.DSH_SYSTEM_PROMPT ?? 'You are a meticulous coding agent executing staged automation tasks. Follow the task instructions exactly and write the required output files before finishing.') + (process.env.DSH_GLOBAL_CONTEXT ? '\\n\\n' + process.env.DSH_GLOBAL_CONTEXT : '')"
-    personaSuffix: 'Your working directory is {{cwd}}.'
+    personaSuffix: !!js "'Your working directory is ' + (process.env.DSH_CWD ?? process.cwd()) + '.'"
 
 # Portable skill roots (2026.08.24): EnsureProcess injects
 # DSH_SKILLS_DIRS = <exe>\skills;<user home>\.claude\skills (';'-joined,

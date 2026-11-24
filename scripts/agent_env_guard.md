@@ -47,3 +47,24 @@
 - git clone GitHub 报 "Failed to connect ... port 443"：用户有代理时用
   `git -c http.proxy=http://127.0.0.1:7897 -c https.proxy=http://127.0.0.1:7897 clone ...`
   单次代用；不要写全局 .gitconfig（代理关闭后 git 会全断）。
+
+## 完整性标签分区（2026-11-19 根治重构）
+
+Windows 完整性规则速记：子进程 IL = min(父进程 IL, exe 标签)；低进程写不了
+Medium 对象（No-Write-Up），但写"更低"对象、以及把自己 exe 标签 Low→Medium 都允许。
+
+- **用户启动面 = Medium**：镜像目录 "Execute - 副本"（守卫 Job 2b 显式
+  Medium (OI)(CI)，新部署 exe 生即 Medium）；用户日常工具 exe 登记在
+  `.autodev\guard_medium_exes.txt`（守卫 Job 1b 每拍强制 Medium）。
+- **Agent 写入面 = Low**：`build/`、`Execute/`、`.autodev/`、镜像内
+  `TestSandbox/`（守卫 Job 2 显式 Low (OI)(CI)）——低完整性会话可直接
+  编译、暂存部署、写沙箱产物。
+- **低完整性会话往镜像部署必须走 Job 4 桥**（`.autodev\deploy_request.txt`：
+  `move|<src>|<dst>` / `copy|<src>|<dst>`，守卫以 Medium 代执行；目标被运行中
+  进程锁定会被拒，先 rename 进 ~temp 再 copy）。Medium 完整性会话可直接写镜像。
+- **别把用户日常要用的 GUI 工具留在低完整性**：低会话拉起的进程（实测案例：
+  Agent 测试后留存的 QuickTool）是 Low，它后续启动的一切都是 Low。测试完要
+  留存给用户的工具：提醒用户重启它，并把它的 exe 路径登记进
+  guard_medium_exes.txt 让守卫保持其标签为 Medium。
+- AutoCode 自带 Low 启动自愈（检出 → 自修标签 → 守卫计划任务以 Medium 拉起
+  → 约 3 秒接手，main.cpp 守卫桥）；其他工具可复用同一守卫桥模式。

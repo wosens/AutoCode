@@ -383,6 +383,12 @@ public:
     // 后端：claude=1（默认）/ dsh=2（DeepSeekHarness JSON-RPC）/ pi=3（PIAgent NDJSON 流式）。
     bool SaveAgentBackend(int a_iBackend);
     int  LoadAgentBackend();
+    // 2026-11-13 LLM 代理（[Agent] ProxyMode/ProxyHost/ProxyPort）：0=不启动（缺省）/
+    //   1=使用系统代理/2=自定义；模型条目勾「使用代理」时经其发请求（详见 .cpp）。
+    bool SaveProxyConfig(int a_iMode, const QString& a_sHost, int a_iPort);
+    int  LoadProxyMode() const;
+    QString LoadProxyHost() const;
+    int  LoadProxyPort() const;   // 1..65535，非法/缺省 0
     // 2026.08.18 轻量自动配置：DSH 仓库根目录（deepseek-harness 目录；bin.js/cordis.yml 按
     //   固定布局由此推导；空=启动时探测 exe 同级 DeepSeekHarness 目录）。
     bool    SaveDshRoot(const QString& a_sRoot);
@@ -540,6 +546,7 @@ public:
     //      HistoryCount/History0..N；2026-11-07 需求：选项持久化 + 查找历史）----
     struct SFindUiState {
         int m_iScope = 0;        // 0=全部（含关联项目） 1=本项目 2=任务和助手日志
+                                 // 3=关联项目（仅关联根，2026-11-07 同日四改追加）
         bool m_bCase = false;    // 区分大小写
         bool m_bWord = false;    // 全字匹配
         bool m_bRegex = false;   // 使用正则表达式
@@ -547,6 +554,12 @@ public:
     };
     bool SaveFindUiState(const SFindUiState& a_stState);
     SFindUiState LoadFindUiState() const;
+
+    // 2026-11-07（同日四改）查找源码根解析（自 CMainWindow 挪入工程层，纯文件
+    //   静态可单测）：0=工程根+explorer.json 关联根（去重、不存在目录跳过）；
+    //   1=仅工程根；3=仅关联根（「关联项目」范围——无关联根返回空列表）；
+    //   其余（含 2=日志范围不产生源码根）兜底仅工程根。
+    static QStringList SearchRootsFor(const QString& a_sProjectDir, int a_iScope);
 
     // ---- 资源管理器显示隐藏目录（config.ini 的 [Explorer] HiddenDirs，逗号分隔）----
     // 2026.09.23：内置硬编码隐藏清单（build/.git/.vs/node_modules）配置化——显式

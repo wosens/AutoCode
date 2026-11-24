@@ -61,6 +61,11 @@ public:
     bool    ExpertAssistant() const;
     // 2026.08.18 Agent 后端与 DSH 参数（全局单选；1=claude，2=dsh）。
     int     AgentBackend() const;
+    // 2026-11-13 代理设置（[Agent] ProxyMode/Host/Port；详见 UpdateProxyEdits）。
+    int     ProxyMode() const;          // 0=不启动 1=系统 2=自定义
+    QString ProxyHost() const;
+    int     ProxyPort() const;
+    void    UpdateProxyEdits();         // 地址/端口仅自定义档可编（切档刷新）
     QString DshNodePath() const;
     QString DshRoot() const;
     // 2026.09.27 DSH 额外可写目录（[Dsh] ExtraWriteDirs；';' 分隔；沙箱 DACL 放行）。
@@ -233,6 +238,10 @@ private:
     QSpinBox*   m_pSpinClaudeThinkTok = nullptr;   // 2026-10-08 思考预算 MAX_THINKING_TOKENS（0=默认）
     QLineEdit*  m_pEditClaudeSmallModel = nullptr; // 2026-10-08 小模型 ANTHROPIC_SMALL_FAST_MODEL
     QLineEdit*  m_pEditNodePath = nullptr;         // 2026-10-08 全后端共用 node 路径（常用页）
+    // 2026-11-13 代理设置（常用页 Agent 组；仅「使用代理」勾选的模型条目生效）。
+    QComboBox*  m_pComboProxy   = nullptr;
+    QLineEdit*  m_pEditProxyHost = nullptr;
+    QSpinBox*   m_pSpinProxyPort = nullptr;
     QComboBox*  m_pComboDshEffort = nullptr;       // 2026-10-08 思考强度下拉（DSH 页）
     QComboBox*  m_pComboCodexEffort = nullptr;     // 2026-10-08 思考强度下拉（Codex 页）
     QComboBox*  m_pComboHermesEffort = nullptr;    // 2026-10-08 思考强度下拉（Hermes 页）

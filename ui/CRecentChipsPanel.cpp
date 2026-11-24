@@ -221,6 +221,17 @@ CRecentChipsPanel::CRecentChipsPanel(FOpenProject a_fnOpen, FMore a_fnMore,
     pLay->addWidget(m_pLblStat);
 }
 
+// 2026-11-10 带光标销毁兜底：UpdateHoverCursor 经 QGuiApplication::setOverrideCursor
+//   设的是应用级覆盖光标（Qt 全窗口生效、宿主原生区/窗口外不受管——实测残留表现为
+//   「AutoCode 窗口内恒左右箭头、移出窗口即正常」）；对象销毁时 Leave/Hide 兜底
+//   都可能没机会跑，析构内必须配对复位，防 ↔ 光标整体卡死。
+CRecentChipsPanel::~CRecentChipsPanel() {
+    if (m_bCursorSet) {
+        QGuiApplication::restoreOverrideCursor();
+        m_bCursorSet = false;
+    }
+}
+
 void CRecentChipsPanel::SetFilterBar(bool a_bOn) {
     // 2026-10-11 启动页搜索行开关：启用后搜索框可见、Refresh 不再建「更多...」
     //   芯片（全量列表入口由宿主场景自行提供，启动页以过滤替代）。数据不变，
@@ -411,10 +422,17 @@ bool CRecentChipsPanel::eventFilter(QObject* a_pObj, QEvent* a_pEv) {
     //   （Hide）兑底中止并存盘，防止菜单被外部关闭后停留在拖拽态。
     const QEvent::Type t = a_pEv->type();
     if (t == QEvent::Hide) {
-        if (m_bResizing && DragScopeContains(a_pObj)) {
-            m_bResizing = false;
+        if (DragScopeContains(a_pObj)) {
+            // 2026-11-10 修左右箭头光标残留：菜单收起（点外部/Esc/程序化 Hide）时
+            //   Leave 事件不保证送达（收起组件随即隐藏、不再收事件），hover 期间
+            //   设置的应用级覆盖光标若只靠 Leave 复位就会整体残留。Hide 一律兜底
+            //   复位（UpdateHoverCursor(0) 有 m_bCursorSet 配对守卫，未设置时空转）；
+            //   拖拽态仅菜单关闭这一条路径进来，存盘语义不变。
+            if (m_bResizing) {
+                m_bResizing = false;
+                SaveUserSize();   // 菜单被关（Esc/程序化）：当前尺寸落盘
+            }
             UpdateHoverCursor(0);
-            SaveUserSize();   // 菜单被关（Esc/程序化）：当前尺寸落盘
         }
         return QWidget::eventFilter(a_pObj, a_pEv);
     }

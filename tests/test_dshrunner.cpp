@@ -183,6 +183,40 @@ int main(int argc, char* argv[]) {
                 || !aP.at(4).endsWith(QStringLiteral("/dsh/sdk.autocode.patch.yml"))) {
                 Fail(QStringLiteral("Profile 布局启动参数错误: %1").arg(aP.join(QLatin1Char(' '))));
             }
+            // 2026-11-15 周报工程实害回归：部署层 patch 的 personaSuffix 不得再引用
+            //   上游模板变量（0.2.2-rc.3 起只注册 provider/model，{{cwd}} 已被删除，
+            //   引用即 unknown prompt variable 炸掉每轮调用）——改用 !!js 在组合层
+            //   求值（DSH_CWD 环境变量，AutoCode 启动 DSH 时已注入）。本断言锁死：
+            //   随测试 exe 部署的 patch（POST_BUILD 同步）personaSuffix 行不得含 {{。
+            {
+                const QString sPatch = QCoreApplication::applicationDirPath()
+                    + QStringLiteral("/dsh/sdk.autocode.patch.yml");
+                QFile fPatch(sPatch);
+                if (!fPatch.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                    Fail(QStringLiteral("部署 patch 不可读: %1").arg(sPatch));
+                } else {
+                    bool bSuffixFound = false;
+                    while (!fPatch.atEnd()) {
+                        const QString sLine = QString::fromUtf8(fPatch.readLine());
+                        if (!sLine.contains(QStringLiteral("personaSuffix"))) {
+                            continue;
+                        }
+                        bSuffixFound = true;
+                        if (sLine.contains(QStringLiteral("{{"))) {
+                            Fail(QStringLiteral("personaSuffix 仍引用上游模板变量（上游已删 {{cwd}}，必炸）: %1")
+                                     .arg(sLine.trimmed()));
+                        }
+                        if (!sLine.contains(QStringLiteral("DSH_CWD"))) {
+                            Fail(QStringLiteral("personaSuffix 应经 !!js 取 DSH_CWD（组合层求值）: %1")
+                                     .arg(sLine.trimmed()));
+                        }
+                        break;
+                    }
+                    if (!bSuffixFound) {
+                        Fail(QStringLiteral("部署 patch 缺 personaSuffix 配置项"));
+                    }
+                }
+            }
             // 造 Legacy 布局根：仅旧两件套（apps/cli 无 → 判 Legacy）
             const QString sL = oTmp.path() + QStringLiteral("/l");
             QDir().mkpath(sL + QStringLiteral("/packages/examples/jsonrpc-demo/lib"));

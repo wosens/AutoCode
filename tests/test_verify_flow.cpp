@@ -416,6 +416,102 @@ private slots:
 #endif // Q_OS_WIN
     }
 
+    // ============ 2026-11-20 全后端百分比自动压缩（FinishAdhocSuccess 主动触发） ============
+    //   非 claude 后端原先只靠「超窗报错自愈」（需干净 exceeds 文案），中继/网关对
+    //   超大会话直接掐流时永远不触发（11-20 pi 49 万 token 会话连败实录）。修复后：
+    //   轮次成功收尾时 fill ≥ AutoCompactPct × 窗口 → 自动压缩两步（fork 摘要→
+    //   重播种）。Hermes 桩验证：大占用首轮触发 compact_start/compact_done 且摘要
+    //   prompt 真实下发；压缩后小占用轮不再触发（每会话仅一次）。
+    void adhocAutoCompactAllBackends() {
+#ifdef Q_OS_WIN
+        const QString sNode = QStandardPaths::findExecutable(QStringLiteral("node"));
+        if (sNode.isEmpty()) {
+            QSKIP("本机无 node，跳过 stub CLI 自动压缩用例");
+        }
+        QTemporaryDir oTmp;
+        QVERIFY(oTmp.isValid());
+        const QString sProj = oTmp.path() + QStringLiteral("/proj");
+        QDir().mkpath(sProj + QStringLiteral("/.autodev"));
+        const QString sRoot = oTmp.path() + QStringLiteral("/HermesHarness");
+        QVERIFY(QDir().mkpath(sRoot + QStringLiteral("/dist")));
+        const QString sLog = oTmp.path() + QStringLiteral("/stub_calls.log");
+        {
+            QFile fCli(sRoot + QStringLiteral("/dist/cli.js"));
+            QVERIFY(fCli.open(QIODevice::WriteOnly | QIODevice::Text));
+            // prompt 含 BIG → assistant usage input 160000（窗口探测 stub-model=200K，
+            // 默认 75% 阈值 150K → 触发）；否则 usage 5000（压缩两步轮与控制轮不触发）。
+            fCli.write(QStringLiteral(
+                "let s='';process.stdin.on('data',d=>s+=d);"
+                "process.stdin.on('end',()=>{"
+                "require('fs').appendFileSync(%1,'===\\n'+s+'\\n');"
+                "setTimeout(()=>{"
+                "const big=s.includes('BIG');"
+                "console.log(JSON.stringify({type:'assistant',text:big?'大占用轮':'普通轮',model:'stub-model',usage:{input:big?160000:5000,output:5}}));"
+                "console.log(JSON.stringify({type:'result',subtype:'success',sessionId:'stub-sid-ac',text:big?'首轮完成':'完成'}));"
+                "},300);"
+                "});")
+                .arg(QStringLiteral("'") + sLog + QStringLiteral("'"))
+                .toUtf8());
+            fCli.close();
+        }
+        CAgentRunnerFactory::SetBackend(CAgentRunnerFactory::BackendHermes);
+        CHermesRunner::SetHermesRoot(sRoot);
+        CHermesRunner::SetHermesNodePath(sNode);
+        CHermesRunner::SetHermesModel(QStringLiteral("stub-model"));
+        CHermesRunner::SetHermesApiKey(QStringLiteral("sk-stub"));
+        CHermesRunner::SetHermesBaseUrl(QStringLiteral("http://stub:9000"));
+        CHermesRunner::SetHermesHomeOverride(oTmp.path() + QStringLiteral("/home"));
+
+        CProjectManager stPm(nullptr);
+        QVERIFY(stPm.Open(sProj));
+        CTaskOrchestrator stOrch(&stPm);
+        int iFinished = 0;
+        int iCompactStart = 0;
+        int iCompactDone = 0;
+        QStringList aTexts;
+        QObject::connect(&stOrch, &CTaskOrchestrator::sigAdhocFinished,
+                         [&](const QString&) { ++iFinished; });
+        QObject::connect(&stOrch, &CTaskOrchestrator::sigAdhocEvent,
+                         [&](const QString&, const QString& sKind, const QString&) {
+                             if (sKind == QStringLiteral("compact_start")) { ++iCompactStart; }
+                             if (sKind == QStringLiteral("compact_done")) { ++iCompactDone; }
+                         });
+        QObject::connect(&stOrch, &CTaskOrchestrator::sigAdhocAssistantText,
+                         [&](const QString&, const QString& sText) { aTexts << sText; });
+
+        // ① 大占用轮：成功收尾即自动压缩两步（收尾 done → compact_start → 摘要 →
+        //   重播种 → compact_done）。finished：首轮 + 重播种收尾 = 2。
+        stOrch.SubmitAdhoc(QStringLiteral("asst-ac"), QStringLiteral("BIG 查看工程结构"),
+                           CTaskOrchestrator::PermAuto, QString(), nullptr);
+        for (int iWait = 0; iWait < 800 && iCompactDone < 1; ++iWait) {
+            QTest::qWait(100);
+        }
+        QCOMPARE(iCompactStart, 1);
+        QCOMPARE(iCompactDone, 1);
+        QVERIFY(iFinished >= 2);
+        // 摘要 prompt 真实下发到桩（含精炼总结要求）；重播种 prompt = 摘要正文。
+        QFile fLog(sLog);
+        QVERIFY(fLog.open(QIODevice::ReadOnly));
+        const QString sCalls = QString::fromUtf8(fLog.readAll());
+        fLog.close();
+        QVERIFY2(sCalls.contains(QStringLiteral("精炼总结")),
+                 "压缩两步的摘要请求应真实下发");
+        // 桩调用 ≥3（首轮+摘要+重播种；命名探针在长等待窗口内可能加插一轮）。
+        QVERIFY(sCalls.count(QStringLiteral("===")) >= 3);
+        // ② 压缩后同会话小占用轮：不再触发（fill 5000 < 150K 阈值）。
+        const int iStartBefore = iCompactStart;
+        stOrch.SubmitAdhoc(QStringLiteral("asst-ac"), QStringLiteral("普通问题：继续"),
+                           CTaskOrchestrator::PermAuto, QString(), nullptr);
+        for (int iWait = 0; iWait < 400 && iFinished < 3; ++iWait) {
+            QTest::qWait(100);
+        }
+        QTest::qWait(6000);   // 控制轮/命名探针收尾余量
+        QCOMPARE(iCompactStart, iStartBefore);
+#else
+        QSKIP("非 Windows 平台跳过");
+#endif // Q_OS_WIN
+    }
+
     // ============ 2026-10-30 深链静默输出·零工具兑底补发（用户需求：执行结果改由专家轮统一输出） ============
     //   零工具执行轮（纯问答）→ deep_skip_verify：无验证轮呈现结果，静默文本必须
     //   兑底补发（否则答案因静默机制丢失）。对照：deepChainCleanupPromptsAndChainAnchor
@@ -477,6 +573,134 @@ private slots:
         // 规划轮压缩上屏 1 次（DeepPlan 分支）+ 零工具兑底补发 1 次（FlushDeepMuted）
         //   ——执行轮答案不因静默机制丢失。
         QCOMPARE(aTexts.join(QLatin1Char('\n')).count(QStringLiteral("直接回答")), 2);
+        CTaskOrchestrator::SetAdhocDeepOverride(-1);
+        CAgentRunnerFactory::SetBackend(CAgentRunnerFactory::BackendClaude);
+        CHermesRunner::SetHermesRoot(QString());
+        CHermesRunner::SetHermesNodePath(QString());
+        CHermesRunner::SetHermesHomeOverride(QString());
+#else
+        QSKIP("非 Windows 平台跳过");
+#endif // Q_OS_WIN
+    }
+
+    // ============ 2026-11-11 死结护栏：回炉无进展×裸「继续」拦截（GitLab 实害回归） ============
+    //   实害：GitLab 工程 Docker 托盘修复任务，验收含「用户目检/拖拽」项 → 验证
+    //   恒 FAIL → 回炉轮零变更 → deep_noprogress 终止 → 用户发「继续」→ 重启一条
+    //   注定同样终局的链……5 次「继续」=5 轮全空转，还逼出 Agent「连续继续=授权
+    //   重装 Docker」的危险升级。护栏：noprogress 置位 bDeepWaitUser → 裸「继续」
+    //   被 SubmitAdhoc 拦下（wait_user_hold，不消耗轮次）；「仍然继续」显式确认
+    //   放行一轮（wait_user_release）；再无进展再次置位。
+    void deepNoProgressWaitUserGate() {
+#ifdef Q_OS_WIN
+        const QString sNode = QStandardPaths::findExecutable(QStringLiteral("node"));
+        if (sNode.isEmpty()) {
+            QSKIP("本机无 node，跳过 stub CLI 死结护栏用例");
+        }
+        QTemporaryDir oTmp;
+        QVERIFY(oTmp.isValid());
+        const QString sProj = oTmp.path() + QStringLiteral("/proj");
+        QDir().mkpath(sProj + QStringLiteral("/.autodev"));
+        // 预置一个真实源文件：回炉无进展检测用工作区指纹（空工程返回空串会跳过
+        //   检测，永远到不了 noprogress）；stub 工具事件不真写盘 → 修复轮零变更。
+        {
+            QFile fSeed(sProj + QStringLiteral("/src.cpp"));
+            QVERIFY(fSeed.open(QIODevice::WriteOnly | QIODevice::Text));
+            fSeed.write("int main() { return 0; }\n");
+            fSeed.close();
+        }
+        const QString sRoot = oTmp.path() + QStringLiteral("/HermesHarness");
+        QVERIFY(QDir().mkpath(sRoot + QStringLiteral("/dist")));
+        const QString sLog = oTmp.path() + QStringLiteral("/noprogress_calls.log");
+        {
+            QFile fCli(sRoot + QStringLiteral("/dist/cli.js"));
+            QVERIFY(fCli.open(QIODevice::WriteOnly | QIODevice::Text));
+            // 分支：验证轮→恒 FAIL（归因用户动作，非环境词）；修复/执行轮→工具声明
+            //   （不真写盘）+result；规划轮→计划。两链各 5 次调用。
+            fCli.write(QStringLiteral(
+                "let s='';process.stdin.on('data',d=>s+=d);"
+                "process.stdin.on('end',()=>{"
+                "require('fs').appendFileSync(%1,'===\\n'+s+'\\n');"
+                "setTimeout(()=>{"
+                "if(s.includes('验证轮')){"
+                "console.log(JSON.stringify({type:'assistant',text:'（过程稿）逐项核对：工程文件零变更。\\nVERIFY:FAIL',model:'stub-model',usage:{input:10,output:5}}));"
+                "console.log(JSON.stringify({type:'result',subtype:'success',sessionId:'stub-np-1',text:'【需求对照】\\n1. 实现登录功能 → ⭕未验证：托盘图标需用户手动拖拽确认（程序化路径已穷尽）\\n【改动摘要】无新增改动。\\n【验证结论】等待用户手动操作后复验。\\nVERIFY:FAIL'}));"
+                "}else if(s.includes('修复轮')){"
+                "console.log(JSON.stringify({type:'tool',tool:'Edit',input:{file_path:'a.cpp'}}));"
+                "console.log(JSON.stringify({type:'assistant',text:'已检查现有改动：无需新增修改。',model:'stub-model',usage:{input:20,output:8}}));"
+                "console.log(JSON.stringify({type:'result',subtype:'success',sessionId:'stub-np-1',text:'修复检查报告：现有改动已覆盖需求，无新增修改项。'}));"
+                "}else if(s.includes('规划轮')){"
+                "console.log(JSON.stringify({type:'assistant',text:'规划中：先读工程相关文件…',model:'stub-model',usage:{input:10,output:5}}));"
+                "console.log(JSON.stringify({type:'result',subtype:'success',sessionId:'stub-np-1',text:'## 目标\\n实现X\\n## 需求清单\\n1. 实现登录功能\\n## 实施步骤\\n1. 改 a.cpp\\n## 验收标准\\n1. 工程可编译'}));"
+                "}else{"
+                "console.log(JSON.stringify({type:'tool',tool:'Edit',input:{file_path:'a.cpp'}}));"
+                "console.log(JSON.stringify({type:'assistant',text:'已按计划完成实现：a.cpp 新增登录拦截',model:'stub-model',usage:{input:20,output:8}}));"
+                "console.log(JSON.stringify({type:'result',subtype:'success',sessionId:'stub-np-1',text:'实施报告：1) a.cpp 新增登录拦截；无遗留问题。'}));"
+                "}"
+                "},300);"
+                "});")
+                .arg(QStringLiteral("'") + sLog + QStringLiteral("'"))
+                .toUtf8());
+            fCli.close();
+        }
+        CAgentRunnerFactory::SetBackend(CAgentRunnerFactory::BackendHermes);
+        CHermesRunner::SetHermesRoot(sRoot);
+        CHermesRunner::SetHermesNodePath(sNode);
+        CHermesRunner::SetHermesModel(QStringLiteral("stub-model"));
+        CHermesRunner::SetHermesApiKey(QStringLiteral("sk-stub"));
+        CHermesRunner::SetHermesBaseUrl(QStringLiteral("http://stub:9000"));
+        CHermesRunner::SetHermesHomeOverride(oTmp.path() + QStringLiteral("/home"));
+
+        CProjectManager stPm(nullptr);
+        QVERIFY(stPm.Open(sProj));
+        CTaskOrchestrator stOrch(&stPm);
+        CTaskOrchestrator::SetAdhocDeepOverride(1);
+        int iFinished = 0;
+        QStringList aEvents;
+        QObject::connect(&stOrch, &CTaskOrchestrator::sigAdhocFinished,
+                         [&](const QString&) { ++iFinished; });
+        QObject::connect(&stOrch, &CTaskOrchestrator::sigAdhocEvent,
+                         [&](const QString&, const QString& sKind, const QString&) {
+                             aEvents << sKind; });
+
+        // 链 1：规划→执行→验证FAIL→修复→验证FAIL→指纹相同→noprogress 终止。
+        stOrch.SubmitAdhoc(QStringLiteral("asst-np"), QStringLiteral("实现登录功能"),
+                           CTaskOrchestrator::PermAuto, QString(), nullptr);
+        for (int iWait = 0; iWait < 800 && iFinished < 1; ++iWait) {
+            QTest::qWait(100);
+        }
+        QCOMPARE(iFinished, 1);
+        QVERIFY(aEvents.contains(QStringLiteral("deep_noprogress")));
+
+        QFile fLog(sLog);
+        QVERIFY(fLog.open(QIODevice::ReadOnly));
+        const QString sCalls1 = QString::fromUtf8(fLog.readAll());
+        fLog.close();
+        QCOMPARE(sCalls1.count(QStringLiteral("===")), 5);   // 规划/执行/验证/修复/验证
+
+        // 裸「继续」：被拦（同步返回，无新 stub 调用、无新链）。
+        stOrch.SubmitAdhoc(QStringLiteral("asst-np"), QStringLiteral("继续"),
+                           CTaskOrchestrator::PermAuto, QString(), nullptr);
+        QCOMPARE(iFinished, 2);   // 拦截分支同步 emit sigAdhocFinished（归零面板运行态）
+        QVERIFY(aEvents.contains(QStringLiteral("wait_user_hold")));
+        QTest::qWait(600);   // 确认无新调用（被拦指令未起轮）
+        QVERIFY(fLog.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(fLog.readAll()).count(QStringLiteral("===")), 5);
+        fLog.close();
+
+        // 「仍然继续」：显式确认放行 → 重跑一整链 → 仍无进展 → 再次 noprogress。
+        stOrch.SubmitAdhoc(QStringLiteral("asst-np"), QStringLiteral("仍然继续"),
+                           CTaskOrchestrator::PermAuto, QString(), nullptr);
+        QVERIFY(aEvents.contains(QStringLiteral("wait_user_release")));
+        for (int iWait = 0; iWait < 800 && iFinished < 3; ++iWait) {
+            QTest::qWait(100);
+        }
+        QCOMPARE(iFinished, 3);
+        QCOMPARE(aEvents.count(QStringLiteral("deep_noprogress")), 2);
+        QCOMPARE(aEvents.count(QStringLiteral("wait_user_hold")), 1);
+        QVERIFY(fLog.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(fLog.readAll()).count(QStringLiteral("===")), 10);
+        fLog.close();
+
         CTaskOrchestrator::SetAdhocDeepOverride(-1);
         CAgentRunnerFactory::SetBackend(CAgentRunnerFactory::BackendClaude);
         CHermesRunner::SetHermesRoot(QString());
@@ -901,6 +1125,49 @@ private slots:
         QVERIFY(!CTaskOrchestrator::IsAdhocQueryPrompt(
             QStringLiteral("处理这个任务")));
         QVERIFY(!CTaskOrchestrator::IsAdhocQueryPrompt(QString()));
+    }
+
+    void testDeepAckPromptHeuristic() {
+        // ============ 2026-11-11 确认/收尾类跳过深度链（PixelPorter 实害） ============
+        // 用户一句「我取消VMware的拉伸模式就可以了」被深度链当成新任务：规划
+        //   自造 5 条需求→验证 FAIL→回炉零变更→「回炉无进展」空转 44 分钟。
+        // ① 确认/收尾类 → true：跳过深度链直投纯对话。
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(
+            QStringLiteral("我取消VMware的拉伸模式就可以了")));   // 本次实害原句
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("可以了")));
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("没问题")));
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("问题已经解决了")));
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(
+            QStringLiteral("我验证过了运行正常了")));   // 无分句符号的弱信号确认
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("OK")));
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("收到")));
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("好的")));
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("修好了")));
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("任务完成")));
+        QVERIFY(CTaskOrchestrator::IsAdhocAckPrompt(
+            QStringLiteral("运行正常了")));   // 弱信号+无否定词
+        // ② 复合句（分句符号，确认词只覆盖部分分句）→ false：保守放行深链/查询判定。
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(
+            QStringLiteral("可以了，再帮我增加一个导出按钮")));
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(
+            QStringLiteral("解决了。顺便问下上下文压缩是什么？")));
+        // ③ 含否定/失败词 → false（还没解决 ≠ 确认）。
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("还没解决")));
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("没成功")));
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(QStringLiteral("成功了但仍然报错")));
+        // ④ 改码动词优先/复合请求 → false：混合句按改码处理；无标点复合句
+        //   （「可以了然后…」）启发式不拦，由规划轮 PLAN:NOP/正常规划兜底。
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(
+            QStringLiteral("可以了，然后优化一下那个函数")));
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(
+            QStringLiteral("修复登录页面的按钮")));
+        // ⑤ 查询信号（问号/查询动词）→ false：走既有查询直投路径。
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(
+            QStringLiteral("为什么改成这样就成功了？")));
+        // ⑥ 长句/空文本 → false（长句必是实质指令）。
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(QString(
+            QStringLiteral("好")).repeated(50)));
+        QVERIFY(!CTaskOrchestrator::IsAdhocAckPrompt(QString()));
     }
 
     void testDeepAuxTextCompress() {

@@ -774,6 +774,14 @@ QProcessEnvironment CDeepSeekRunner::DshProbeEnv() {
         oEnv.insert(QStringLiteral("DSH_LLM_CTX"), QString::number(stM.iCtx));
         oEnv.insert(QStringLiteral("DSH_LLM_MAXTOK"), QString::number(stM.iMaxTok));
         oEnv.insert(QStringLiteral("AUTOCODE_DSH_API_KEY"), stM.sApiKey);
+        // 2026-11-13 条目级代理：探测进程同口径注入（DSH 原生 fetch 认
+        //   NODE_USE_ENV_PROXY + HTTP(S)_PROXY；空 = 直连）。
+        {
+            const QString sPxUrl = CAgentRunnerBase::ResolveLlmProxyUrl(stM.bUseProxy);
+            if (!sPxUrl.isEmpty()) {
+                CAgentRunnerBase::InjectLlmProxyEnv(oEnv, sPxUrl);
+            }
+        }
     }
     if (!oEnv.contains(QStringLiteral("GLM_CUSTOM_API_KEY"))
         && !QProcessEnvironment::systemEnvironment()
@@ -1953,6 +1961,14 @@ bool CDeepSeekRunner::EnsureProcess(const QString& a_sWorkDir) {
         oEnv.insert(QStringLiteral("DSH_LLM_CTX"), QString::number(stM.iCtx));
         oEnv.insert(QStringLiteral("DSH_LLM_MAXTOK"), QString::number(stM.iMaxTok));
         oEnv.insert(QStringLiteral("AUTOCODE_DSH_API_KEY"), stM.sApiKey);
+        // 2026-11-13 条目级代理（DSH 原生 fetch 靠 NODE_USE_ENV_PROXY + HTTP(S)_PROXY；
+        //   长驻进程仅冷启动烘 env——代理开关变更需下一进程；空 = 直连）。
+        {
+            const QString sPxUrl = CAgentRunnerBase::ResolveLlmProxyUrl(stM.bUseProxy);
+            if (!sPxUrl.isEmpty()) {
+                CAgentRunnerBase::InjectLlmProxyEnv(oEnv, sPxUrl);
+            }
+        }
         // 2026.09.10 连接类失败定位（用户实测：本地 ollama 停服 → "Connection error" 裸文本
         //   无目标地址，远端/本地不分排查一圈）：记录本进程实际 LLM 目标，失败提示时呈现。
         m_sLlmBaseUrl = stM.sBaseURL;

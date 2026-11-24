@@ -28,6 +28,8 @@ public:
     void ScrollBlockToTop(CMessageBlock* a_pBlock);
     // FR-4：重建型大批量追加前重置跟随标志（重建等同「跳到最新」，应强制跟随到底）。
     void ResetFollow() { m_bFollow = true; }
+    // 2026-11-10 贴底判定（容差 24 与 slotScrolled 同口径；供流呈现器 Append 前快照）。
+    bool AtBottom() const;
 
     // 反向分页：把一批更早的块插入视图顶部。锚定原首块（插前布局首块插后仍滚到
     //   视口顶），原可视内容纹丝不动，新块在其上方可继续上滚；分帧重锚吸收 Markdown

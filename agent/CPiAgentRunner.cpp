@@ -733,6 +733,14 @@ void CPiAgentRunner::StartStageImpl(const QString& a_sWorkDir,
           << QStringLiteral("--no-themes")
           // 非交互全自动：忽略（而非信任）工程本地可执行内容，避免无头模式挂起。
           << QStringLiteral("--no-approve");
+    // 2026-11-11 宿主保护（GitLab 实害根治）：pi 守护扩展 tool_call hook 拦截
+    //   「终止 AutoCode 宿主」类命令（按名/批量 PID），RPC confirm 路由到主实例
+    //   弹窗征得用户同意。pi args.ts 明示 --no-extensions 下显式 -e 仍生效——
+    //   只加载守护扩展，用户扩展/内置扩展零加载（行为面与历史一致）；扩展文件
+    //   缺失（旧部署）时不传参数，行为同旧版。
+    if (!GuardExtensionPath().isEmpty()) {
+        aArgs << QStringLiteral("--extension") << GuardExtensionPath();
+    }
     const QStringList aSkillDirs = CAgentRunnerBase::SharedSkillDirs();
     for (const QString& sDir : aSkillDirs) {
         aArgs << QStringLiteral("--skill") << sDir;
@@ -811,6 +819,16 @@ void CPiAgentRunner::StartStageImpl(const QString& a_sWorkDir,
         }
         // 未知名 provider：不注入，靠 pi 自身 auth 文件（设置页 tooltip 有指引）。
     }
+    // 2026-11-13 LLM 代理（激活/覆盖条目勾「使用代理」→ [Agent] 代理设置生效时注入；
+    //   pi 的 undici 认 HTTP(S)_PROXY env，NO_PROXY 免回环，详见基类说明）。
+    {
+        const bool bUseProxy = bCustomActive && s_aPiModels.at(iUseProv).bUseProxy;
+        const QString sLlmProxy = CAgentRunnerBase::ResolveLlmProxyUrl(bUseProxy);
+        if (!sLlmProxy.isEmpty()) {
+            CAgentRunnerBase::InjectLlmProxyEnv(oEnv, sLlmProxy);
+            emit sigInfo(QStringLiteral("[pi-model] LLM 请求经代理：%1").arg(sLlmProxy));
+        }
+    }
     m_pProc->setProcessEnvironment(oEnv);
     m_pProc->setWorkingDirectory(a_sWorkDir);
     // 2026.08.24 全局规则运行时注入（便携口径，不复制进 ~/.pi）：pi 的全局上下文
@@ -871,11 +889,101 @@ void CPiAgentRunner::SendRpcFrame(const QJsonObject& a_oCmd) {
     m_pProc->write(QJsonDocument(a_oCmd).toJson(QJsonDocument::Compact) + '\n');
 }
 
+// —— 2026-11-11 宿主保护（GitLab 实害根治）：守护扩展 confirm 路由 ——
+
+QString CPiAgentRunner::s_sAskExeOverride;   // 测试注入（生产恒空=用 AutoCode.exe 自身）
+
+QString CPiAgentRunner::GuardExtensionPath() {
+    // 扩展正本随部署走（exe 同级 pi\autocode-guard.ts，CMake 拷贝；副本经更新程序同步行）；
+    // 缺文件（旧部署/测试环境）回空串 → 不传 --extension，行为同旧版。
+    const QString sPath = QDir(QCoreApplication::applicationDirPath())
+                              .absoluteFilePath(QStringLiteral("pi/autocode-guard.ts"));
+    return QFile::exists(sPath) ? QDir::toNativeSeparators(sPath) : QString();
+}
+
+void CPiAgentRunner::SendUiConfirmResponse(const QString& a_sReqId, bool a_bConfirmed) {
+    SendRpcFrame(QJsonObject{
+        {QStringLiteral("type"), QStringLiteral("extension_ui_response")},
+        {QStringLiteral("id"), a_sReqId},
+        {QStringLiteral("confirmed"), a_bConfirmed}});
+}
+
+void CPiAgentRunner::HandleExtensionUiRequest(const QJsonObject& oRoot) {
+    const QString sId = oRoot.value(QStringLiteral("id")).toString();
+    // 串行防御：已有进行中确认 → 直接取消新请求（pi 单 pending，正常不会并发）。
+    if (m_pUiAsk != nullptr) {
+        SendRpcFrame(QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("extension_ui_response")},
+            {QStringLiteral("id"), sId},
+            {QStringLiteral("cancelled"), true}});
+        return;
+    }
+    const QString sTitle = oRoot.value(QStringLiteral("title")).toString();
+    const QString sMessage = oRoot.value(QStringLiteral("message")).toString();
+    // 本实例 ask 管道名（同 CAgentRunnerBase 注入子进程的构造规则 AutoCodeMcpAsk-<pid>）；
+    // ask 子进程连回主实例管道，主窗口弹 CAskUserDialog（选项按钮「允许/拒绝」）。
+    QProcess* pAsk = new QProcess(this);
+    pAsk->setProgram(s_sAskExeOverride.isEmpty()
+                         ? QCoreApplication::applicationFilePath()
+                         : s_sAskExeOverride);
+    pAsk->setArguments({QStringLiteral("--ask"), QStringLiteral("300"),
+                        QStringLiteral("--options"), QStringLiteral("允许,拒绝"),
+                        sTitle, sMessage});
+    QProcessEnvironment oEnv = QProcessEnvironment::systemEnvironment();
+    oEnv.insert(QStringLiteral("AUTOCODE_ASK_PIPE"),
+                QStringLiteral("AutoCodeMcpAsk-%1").arg(QCoreApplication::applicationPid()));
+    pAsk->setProcessEnvironment(oEnv);
+    m_pUiAsk = pAsk;
+    m_sPendingUiReqId = sId;
+    const QString sReqId = sId;
+    QObject::connect(pAsk, &QProcess::finished, this,
+        [this, sReqId](int a_iExitCode, QProcess::ExitStatus) {
+            // 退出码 0=已答复；仅「允许」精确放行（拒绝/取消/超时/关窗/不可用一律拒绝——
+            //   默认安全：宁可多问一次，不可未经同意杀宿主）。双口径：测试 stub 直出
+            //   裸答案；生产 RunAskMode 输出带「用户已答复：」前缀（main.cpp UTF-8）。
+            QString sOut = QString::fromUtf8(m_pUiAsk != nullptr
+                                                 ? m_pUiAsk->readAllStandardOutput()
+                                                 : QByteArray()).trimmed();
+            const bool bConfirmed = (a_iExitCode == 0)
+                && (sOut == QStringLiteral("允许")
+                    || sOut.endsWith(QStringLiteral("用户已答复：允许")));
+            SendUiConfirmResponse(sReqId, bConfirmed);
+            if (m_pUiAsk != nullptr) {
+                m_pUiAsk->deleteLater();
+                m_pUiAsk = nullptr;
+            }
+            m_sPendingUiReqId.clear();
+            emit sigInfo(QStringLiteral("🖥 宿主保护确认：%1（命令已%2）")
+                             .arg(bConfirmed ? QStringLiteral("用户允许")
+                                             : QStringLiteral("用户拒绝/取消"),
+                                 bConfirmed ? QStringLiteral("放行")
+                                            : QStringLiteral("拦截")));
+        });
+    pAsk->start();
+    if (pAsk->state() == QProcess::NotRunning) {
+        // 起动失败（极端）：立即拒绝，防 pi 挂起等响应。
+        SendUiConfirmResponse(sId, false);
+        pAsk->deleteLater();
+        if (m_pUiAsk == pAsk) {
+            m_pUiAsk = nullptr;
+            m_sPendingUiReqId.clear();
+        }
+    }
+}
+
 void CPiAgentRunner::Stop() {
     // 静默收尾（同 claude/DSH 语义）：先置终态再 kill，不发 sigFinished。
     m_bFinished = true;
     if (m_pStallTimer != nullptr && m_pStallTimer->isActive()) {
         m_pStallTimer->stop();
+    }
+    // 2026-11-11 宿主保护：进行中的确认弹窗随停止一并终结（防残留窗口）。
+    if (m_pUiAsk != nullptr) {
+        m_pUiAsk->kill();
+        m_pUiAsk->waitForFinished(2000);
+        m_pUiAsk->deleteLater();
+        m_pUiAsk = nullptr;
+        m_sPendingUiReqId.clear();
     }
     if (m_pProc->state() != QProcess::NotRunning) {
         // 2026.10.15 树杀（用户实害：AutoCode 退出后 pi cli.js 及其辅助 python 残留）：
@@ -1013,13 +1121,24 @@ void CPiAgentRunner::HandleLine(const QByteArray& a_sLine) {
             return;
         }
         if (sType == QStringLiteral("extension_ui_request")) {
-            // --no-extensions 下不应出现（防御）：自动取消，防 select/confirm/input
-            //   等待回复的 UI 请求挂起轮次。
-            SendRpcFrame(QJsonObject{
-                {QStringLiteral("type"), QStringLiteral("extension_ui_response")},
-                {QStringLiteral("id"), oRoot.value(QStringLiteral("id")).toString()},
-                {QStringLiteral("cancelled"), true}});
-            return;
+            // 2026-11-11 宿主保护（GitLab 实害根治）：守护扩展（pi\autocode-guard.ts）
+            //   检出「杀 AutoCode 宿主」命令时发 confirm 请求——路由到本实例 ask 弹窗
+            //   （独立进程，不冻结主线程），用户回答后回 extension_ui_response。
+            //   select/input 仍防御性取消（当前无请求方）；notify/setStatus 无需响应
+            //   （fire-and-forget，pi 不挂 pending，不回帧）。
+            const QString sMethod = oRoot.value(QStringLiteral("method")).toString();
+            if (sMethod == QStringLiteral("confirm")) {
+                HandleExtensionUiRequest(oRoot);
+                return;
+            }
+            if (sMethod == QStringLiteral("select") || sMethod == QStringLiteral("input")) {
+                SendRpcFrame(QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("extension_ui_response")},
+                    {QStringLiteral("id"), oRoot.value(QStringLiteral("id")).toString()},
+                    {QStringLiteral("cancelled"), true}});
+                return;
+            }
+            return;   // notify/setStatus：无 pending，不回帧
         }
         if (sType == QStringLiteral("queue_update")) {
             return;   // steer 入队/投递可见性：不上屏（InjectUserTurn 侧已有反馈）
@@ -1068,8 +1187,29 @@ void CPiAgentRunner::HandleLine(const QByteArray& a_sLine) {
                 sResult += v.toObject().value(QStringLiteral("text")).toString();
             }
         } else if (vResult.isObject()) {
+            // pi ToolResult 信封：{content:[{type,text}...], structuredContent:{...},
+            //   details:{...}}。2026-11-10 修助手日志工具卡全是 JSON 乱码（旧代码
+            //   content.toString() 对数组恒空 → 兑底把整信封压成一行 JSON 塞卡，
+            //   用户看到的即 {"content":[...],"structuredContent":...} 乱串）：
+            //   正确口径=解包 content 数组拼 text，空则退 structuredContent.output
+            //   （bash 工具正文在此），最后才兑底原始 JSON。
             const QJsonObject oR = vResult.toObject();
-            sResult = oR.value(QStringLiteral("content")).toString();
+            const QJsonValue vContent = oR.value(QStringLiteral("content"));
+            if (vContent.isArray()) {
+                for (const QJsonValue& v : vContent.toArray()) {
+                    sResult += v.toObject().value(QStringLiteral("text")).toString();
+                }
+            } else if (vContent.isString()) {
+                sResult = vContent.toString();
+            }
+            if (sResult.isEmpty()) {
+                const QJsonValue vOut = oR.value(QStringLiteral("structuredContent"))
+                                           .toObject()
+                                           .value(QStringLiteral("output"));
+                if (vOut.isString()) {
+                    sResult = vOut.toString();
+                }
+            }
             if (sResult.isEmpty()) {
                 sResult = QString::fromUtf8(
                     QJsonDocument(oR).toJson(QJsonDocument::Compact));
