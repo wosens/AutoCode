@@ -67,12 +67,27 @@ inline QString NormalizeModelApiForMerge(const QString& a_sApi) {
     return sApi;
 }
 
-// 条目身份串：URL + 归一 Api + ModelId（忽略大小写）——合并去重与 2026-10-07
-// 对话级模型覆盖解析共用同一口径。
+// 条目身份串：URL + 归一 Api + ModelId（忽略大小写）+ ApiKey + 显示名（区分大小写）
+//   ——共享表合并去重与 2026-10-07 对话级模型覆盖解析共用同一口径。2026-11-14 起
+//   Key 与显示名纳入身份（用户需求：接入点相同但密钥/名称不同的条目各自独立——同
+//   网关多账号、同连接多名目并存，不再被合并吞并）；仅 Ctx/Max/Px 等参数差异仍视为
+//   同一条目（原地更新）。
 inline QString ModelEntryIdentity(const SDshModelEntry& a_stE) {
     return a_stE.sBaseURL.trimmed().toLower() + QChar(1)
          + NormalizeModelApiForMerge(a_stE.sApi) + QChar(1)
-         + a_stE.sModelId.trimmed().toLower();
+         + a_stE.sModelId.trimmed().toLower() + QChar(1)
+         + a_stE.sApiKey.trimmed() + QChar(1)
+         + a_stE.sDisp.trimmed();
+}
+
+// 2026-11-14 同步身份串（超集同步 SyncModelTableToGlobal 专用，较 ModelEntryIdentity
+//   少显示名）：同连接同密钥 = 同一条目——任务表内纯改名可原地更新全局（不产生旧名
+//   幽灵条目）；「严格命中占位」规则区分改名与多名目并存（见该函数注释）。
+inline QString ModelEntrySyncIdentity(const SDshModelEntry& a_stE) {
+    return a_stE.sBaseURL.trimmed().toLower() + QChar(1)
+         + NormalizeModelApiForMerge(a_stE.sApi) + QChar(1)
+         + a_stE.sModelId.trimmed().toLower() + QChar(1)
+         + a_stE.sApiKey.trimmed();
 }
 
 // 2026.10.15 模型列表双击就地编辑的列→字段映射 + 校验回退（纯函数）。2026-10-20
@@ -139,11 +154,27 @@ inline int SharedModelIndexByIdentity(const QList<SDshModelEntry>& a_aTbl,
     return -1;
 }
 
+// 2026-11-14 按同步身份（URL+Api+ModelId+Key，不含显示名）在表中找下标（-1 = 不在
+//   表内）。改名跟踪专用：覆盖快照刷新/编排器覆盖解析光严格身份时，纯改名会误判
+//   「已不在列表」——先严格后同步两级解析（见 CExecutionPanel::SetSharedModels /
+//   CTaskOrchestrator 覆盖解析）。同连接同 Key 多名目时取首条（快照常态已被面板
+//   推送刷新，本四只是兑底）。
+inline int SharedModelIndexBySyncIdentity(const QList<SDshModelEntry>& a_aTbl,
+                                          const SDshModelEntry& a_stE) {
+    const QString sId = ModelEntrySyncIdentity(a_stE);
+    for (int i = 0; i < a_aTbl.size(); ++i) {
+        if (ModelEntrySyncIdentity(a_aTbl.at(i)) == sId) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 // 四张同构模型表合并为一份共享表：
 //   - 基底 = 条目数最多的表（并列取传入顺序靠前者——调用方按优先级传参），
 //     保持基底原序；其余表按传入顺序把「新身份」条目追加到末尾；
-//   - 身份 = URL + 归一化 Api + ModelId（忽略大小写；与 SyncModelTableToGlobal 同口径
-//     外加 chat 归一）；
+//   - 身份 = URL + 归一化 Api + ModelId + ApiKey + 显示名（URL/Api/ModelId 忽略大
+//     小写；SyncModelTableToGlobal 的同步身份少显示名，见 ModelEntrySyncIdentity）；
 //   - 共享当前项优先级：a_iPrefTable（调用方传入的当前后端表，保任务级/后端级
 //     已选模型不被大表盖掉）→ 基底表 → 传入顺序首个有效；均无效 = -1。
 inline SSharedModels MergeSharedModelTables(const QList<QList<SDshModelEntry>>& a_aTables,

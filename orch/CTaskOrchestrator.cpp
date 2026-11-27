@@ -1385,6 +1385,27 @@ QString CTaskOrchestrator::BuildPrompt(CTaskInfo* a_pTask, const SStageDef& a_st
             sTpl += sBlock;   // 软锚点：模板无锚点也保底追加
         }
     }
+
+    // 2026-11-27 (文件落位规矩·用户全局立规) 所有任务阶段统一追加：中间/临时
+    //   文件一律落工程根 ~temp/、文档一律落工程根 doc/——此前各阶段探针脚本/
+    //   日志/报告散落工程根与 build/ 等处（q_*.ps1、res_*.txt 实况），清理与
+    //   .gitignore 成本高。集中注入（同 memory.md 保底追加模式），14 个阶段
+    //   模板无需逐个改；任务目录产物与构建中间目录显式豁免，防误搬家。
+    {
+        const QString sBlock = QStringLiteral(
+            "\n\n## 文件落位规矩（全局立规，必须遵守）\n"
+            "在本工程新建文件时按以下位置落盘（目录不存在则先创建）：\n"
+            "- **中间/临时文件**——探针脚本、测试夹具、日志、截图、dump、输出重定向、"
+            "下载缓存等一切过程产物——一律放工程根 `~temp/` 目录，禁止散落在工程根、"
+            "源码目录或其他位置；\n"
+            "- **文档**——调研报告、方案、使用说明、总结等成文交付物——一律放工程根 "
+            "`doc/` 目录；\n"
+            "- 例外：任务目录 `%1/` 内的阶段产物（plan/design/changelog/changed_files/"
+            "memory.md 等）照旧放任务目录；构建系统自身的中间目录（build/ 等）与工程"
+            "固有文件（源代码、readme、配置）不适用本规矩。\n")
+            .arg(sTaskDir);
+        sTpl += sBlock;
+    }
     return sTpl;
 }
 
@@ -2881,7 +2902,13 @@ void CTaskOrchestrator::ApplySessionModelOverride(SAdhocSession& a_S) {
     //   Codex）——面板菜单下标、runner 静态表、此处解析三方向同一份合并表对齐。
     const SSharedModels stM = MergeSharedModelTables(
         { aPi, aDsh, aHermes, aCodex }, { iPiAct, iDshAct, iHermesAct, iCodexAct }, iPrefTable);
-    const int iIdx = SharedModelIndexByIdentity(stM.aModels, a_S.stModelOv);
+    // 2026-11-14 两级解析：先严格身份（URL+Api+ModelId+Key+名称）后同步身份（不
+    //   含名称）——纯改名的覆盖条目仍能解析（面板推送常态已刷新快照，这里是兑底）；
+    //   换 Key/接入点/模型 id 视为身份已变，走「已不在列表」兑底。
+    int iIdx = SharedModelIndexByIdentity(stM.aModels, a_S.stModelOv);
+    if (iIdx < 0) {
+        iIdx = SharedModelIndexBySyncIdentity(stM.aModels, a_S.stModelOv);
+    }
     if (iIdx < 0) {
         OnAdhocInfo(a_S.sId, QStringLiteral(
             "⚠ 本助手设置的覆盖模型已不在共享模型列表中（列表被编辑），本轮暂时"
@@ -4034,6 +4061,18 @@ QString CTaskOrchestrator::BuildTurnConstraints(const SAdhocSession& a_S) const 
         "——它们是用户正在使用的宿主程序（可能正跑着其它助手会话），绝不是你的"
         "测试残留；若排障中认为某 AutoCode 实例挂死，只允许向用户报告并建议重启；"
         "确需重启实例（如更新部署）也必须先征得用户明确同意，由用户自行操作");
+    // 2026-11-27 文件落位规矩（用户全局立规）：中间/临时文件→工程根 ~temp/，
+    //   文档→工程根 doc/——防助手把探针/日志/报告散落工程根或 build/（此前
+    //   q_*.ps1、res_*.txt 实况，清理与 .gitignore 成本高）。无条件注入：
+    //   只读轮本身禁写文件，天然不会触发。
+    aRules << QStringLiteral(
+        "【文件落位】在本工程新建文件时按位置放（目录不存在就先创建）："
+        "中间/临时文件（探针脚本、测试夹具、日志、截图、dump、输出重定向、"
+        "下载缓存等一切过程产物）一律放工程根 `~temp/` 目录；文档（调研报告、"
+        "方案、使用说明、总结等成文交付物）一律放工程根 `doc/` 目录。例外："
+        "`.autodev/` 下的任务产物与记录（record.md、tasks/<id>/plan.md、"
+        "memory.md 等）、构建系统自身中间目录（build/ 等）与工程固有文件"
+        "（源代码、readme、配置）不适用");
     if (a_S.iPerm != PermReadOnly) {
         aRules << QStringLiteral(
             "【记录】若本轮实际修改了工程源码，结束前用 Edit 向 `.autodev/record.md` 末尾"

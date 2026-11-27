@@ -187,6 +187,17 @@ public:
     QString TaskAssistantFile(const QString& a_sTaskId) const;
     bool WriteTaskAssistantState(const QString& a_sTaskId, const QByteArray& a_sData) const;
     QByteArray ReadTaskAssistantState(const QString& a_sTaskId) const;
+    // —— 分档存储（2026-11-26 架构级根治「整档蒸发」）——
+    //   单文件全量覆盖下任何坏写都同时作用于全部助手（四次事故的共性根源）。分档后
+    //   每助手独立文件：坏一个只损一个，聚合镜像 assistant.json 仅作兼容只读。
+    //   全局  <工程>/.autodev/assistants/<asstId>.json   （正本，每助手一档）
+    //         <工程>/.autodev/assistants/_removed/       （删除/回退留底，删除可逆）
+    //         <工程>/.autodev/assistant.meta.json        （active/backend，小文件）
+    //   任务  .autodev/tasks/<id>/assistants/...           （同构）
+    QString AsstSplitDir(bool a_bTask, const QString& a_sTaskId) const;
+    QByteArray ReadAsstStateAggregated(bool a_bTask, const QString& a_sTaskId) const;
+    bool WriteAsstStateAggregated(bool a_bTask, const QString& a_sTaskId,
+                                  const QByteArray& a_sData) const;
     // 每任务经验记忆：.autodev/tasks/<id>/memory.md（任务各阶段/助手沉淀的经验，agent 自治维护，
     //   本层只读；写入由 prompt 中的追加规则驱动 agent 用 Edit 完成，任务目录已由 InitTaskDir 保证）。
     QString TaskMemoryFile(const QString& a_sTaskId) const;

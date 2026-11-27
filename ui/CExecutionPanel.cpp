@@ -2402,10 +2402,12 @@ void CExecutionPanel::SetSharedModels(const QList<SDshModelEntry>& a_aModels, in
     //   记表供右键「选择模型」菜单与进度条模型名兜底；非 claude 助手的模型名随当前项
     //   即时刷新（下一轮即用新模型，展示口径先行；claude 后端模型自报，不参与共享表）。
     //   2026.10.15 设置页改模型「名称」同步：已有对话级覆盖的助手，覆盖快照按身份
-    //   （URL+Api+ModelId，不含显示名）匹配新表，命中则整条刷新（sDisp 换新显示名 →
+    //   匹配新表，命中则整条刷新（sDisp 换新显示名 →
     //   进度条/菜单即时新名，iCtx/iMaxTok 变更也顺带跟上）并重新落盘+同步编排器会话；
     //   不命中（接入点/模型 id 被改，身份已变）保持旧快照——右键菜单首项自然提示
-    //   「已不在列表」。
+    //   「已不在列表」。2026-11-14 身份扩容（Key/名称入身份）后改两级解析：先严格
+    //   （URL+Api+ModelId+Key+名称）后同步（URL+Api+ModelId+Key，不含名称）——纯改名
+    //   仍能刷新快照，换 Key/接入点/模型 id 则视为身份已变保持旧快照。
     m_aSharedModels = a_aModels;
     m_iSharedActiveModel = a_iActive;
     QString sNewModel;
@@ -2418,7 +2420,10 @@ void CExecutionPanel::SetSharedModels(const QList<SDshModelEntry>& a_aModels, in
         const QString sEffBackend = st.sBackend.isEmpty()
             ? CAgentRunnerFactory::BackendName() : st.sBackend;
         if (st.bModelOv) {
-            const int iOvIdx = SharedModelIndexByIdentity(a_aModels, st.stModelOv);
+            int iOvIdx = SharedModelIndexByIdentity(a_aModels, st.stModelOv);
+            if (iOvIdx < 0) {   // 严格未命中 → 同步身份兑底（纯改名仍刷新）
+                iOvIdx = SharedModelIndexBySyncIdentity(a_aModels, st.stModelOv);
+            }
             if (iOvIdx >= 0) {
                 const SDshModelEntry& stNew = a_aModels.at(iOvIdx);
                 // 身份相同但展示/参数字段有变才刷新（幂等防抖：无变化不重落盘）。
@@ -4646,6 +4651,7 @@ void CExecutionPanel::DeleteAsstCore(const QString& a_sId) {
     if (pAsst == nullptr) {
         return;
     }
+    m_aAsstDroppedByUser.insert(a_sId);   // 2026-11-25 覆盖守卫配套：登记用户显式删除（孤儿核对豁免名单，防已删助手被降级合并复活）
     RemoveAsstTab(*pAsst);   // 摘 Tab + 释放页控件 + 流解绑（预切相邻助手页，防「+」页误增）
     m_aLastStampSecs.remove(AsstStampKey(a_sId));   // 时间戳哨兵随删
     // 2026-11-04 报告页同步关：正展示该助手的分析报告时随删关闭（报告对家的对话已除）。

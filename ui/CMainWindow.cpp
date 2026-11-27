@@ -9,6 +9,7 @@
 #include <QSplitter>
 #include <QFileDialog>
 #include <QMessageBox>
+#include <QSaveFile>   // 2026-11-26 基线文件原子写（自检自愈配套）
 #include <QPointer>
 #include <QProgressBar>
 #include <thread>
@@ -35,8 +36,10 @@
 #include <QFileSystemWatcher>
 #include <QFileInfo>
 #include <QDir>
+#include <QLockFile>   // 2026-11-26 助手档跨实例写互斥（双实例同开一工程竞态窗口）
 #include <QFile>
 #include "core/CFrwDevice.h"
+#include "core/CShellRecent.h"   // 2026-11-27 Windows 最近文档/任务栏跳转列表集成
 #include <QProcess>
 #include <QCoreApplication>
 #include <QGuiApplication>
@@ -1710,10 +1713,11 @@ void CMainWindow::OpenProjectDir(const QString& a_sDir, bool a_bRecordRecent) {
         const QMessageBox::StandardButton eLock = QMessageBox::question(
             this, QStringLiteral("工程已被其他实例打开"),
             QStringLiteral("该工程正被另一个 AutoCode 实例使用：\n%1\n\n"
-                           "两个实例同时操作同一工程时，助手对话、任务状态、"
-                           "guide/record 等会以后写覆盖先写互相冲掉"
-                           "（仅历史库 history.db 并发安全）。\n"
-                           "建议改开别的工程，或本实例只浏览不提交。\n\n"
+                           "两个实例同时操作同一工程时，后开实例的旧内存会覆盖"
+                           "先开实例刚写入的数据，曾三次造成助手档案蒸发\n"
+                           "（2026-11-25 两次、11-26 一次，现虽有写前留底兑底，"
+                           "仍强烈建议不要双开）。\n\n"
+                           "建议：改开别的工程，或先关闭另一实例再打开本工程。"
                            "仍要在此实例打开吗？").arg(sLockDesc),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (eLock != QMessageBox::Yes) {
@@ -2887,6 +2891,11 @@ void CMainWindow::RecordRecent(const QString& a_sDir) {
     }
     m_pPm->AddRecent(a_sDir);   // 内含去重置顶 + 落盘
     RebuildRecentMenu();
+    // 2026-11-27 Windows 打开文件规则：工程目录同步进系统最近文档（开始菜单）
+    //   与任务栏右键跳转列表（条目 = 本exe --project "<工程目录>"，main.cpp 解析）。
+    //   best-effort，失败不影响打开主流程。
+    CShellRecent::AddProjectToShellRecent(a_sDir);
+    CShellRecent::UpdateProjectJumpList(m_pPm->RecentProjects());
 }
 
 void CMainWindow::OnRecentChipOpen(const QString& a_sPath) {
@@ -2926,6 +2935,8 @@ void CMainWindow::OnOpenAllRecent() {
     }
     if (!aRemoved.isEmpty()) {
         RebuildRecentMenu();
+        // 2026-11-27 删除的工程同步剔出任务栏跳转列表（MRU 已收口，重建即可）
+        CShellRecent::UpdateProjectJumpList(m_pPm->RecentProjects());
     }
     if (iRc == QDialog::Accepted && !dlg.SelectedPath().isEmpty()) {
         OpenProjectDir(dlg.SelectedPath());
@@ -4681,6 +4692,260 @@ void CMainWindow::ReloadHistory() {
 }
 
 // —— 助手会话状态持久化（#1）：多助手 v2 档 ↔ .autodev/assistant.json（或 tasks/<id>/）——
+QString CMainWindow::AsstIdsSig(const QJsonArray& a_aAssts) const {
+    // 2026-11-25 覆盖守卫配套：助手 id 集「排序拼接」签名（写入缓存比对键，顺序无关）。
+    QStringList aIds;
+    for (const QJsonValue& v : a_aAssts) {
+        aIds << v.toObject().value(QStringLiteral("id")).toString();
+    }
+    aIds.sort();
+    return aIds.join(QLatin1Char(','));
+}
+
+void CMainWindow::AssistantAuditLog(const QString& a_sKey, const QString& a_sMode,
+                                    const QString& a_sDetail) const {
+    // 2026-11-25 覆盖守卫配套：助手档案写入审计（<工程>/.autodev/assistant_audit.log）。
+    //   只记转变不记心跳（孤儿降级合并/读不出拒写/增删转变），超 4MB 轮转一代防无限膨胀。
+    if (m_pPm == nullptr || m_pPm->ProjectDir().isEmpty()) {
+        return;
+    }
+    const QString sLog = QFileInfo(m_pPm->AssistantStateFile()).absolutePath()
+                         + QStringLiteral("/assistant_audit.log");
+    const QFileInfo stInfo(sLog);
+    if (stInfo.exists() && stInfo.size() > 4 * 1024 * 1024) {
+        QFile::remove(sLog + QStringLiteral(".old"));
+        QFile::rename(sLog, sLog + QStringLiteral(".old"));
+    }
+    QFile f(sLog);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        return;
+    }
+    f.write(QStringLiteral("[%1] %2 key=%3 %4\n")
+                .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd hh:mm:ss")),
+                     a_sMode,
+                     a_sKey.isEmpty() ? QStringLiteral("global") : a_sKey,
+                     a_sDetail)
+                .toUtf8());
+}
+
+void CMainWindow::SnapshotAssistantArchive(const QString& a_sKey, const QByteArray& a_sData) const {
+    // 2026-11-25 时间快照兑底（第二次丢失事故：写点守卫存在未知旁路，17:17~18:13 间
+    //   14 助手档案被无审计覆盖；守卫判据可能被任何未知的面板/档状态组合绕过，
+    //   唯有独立于写路径的时点副本不可绕）。写盘成功后快照到 <工程>/.autodev/
+    //   asst_snapshots/，每自然小时第一写留一份（存在即跳过，稳态心跳零额外 IO），
+    //   保留最近 48 份；命名含 key（global / task-<id>），事故回滚取最近健康份即可。
+    if (m_pPm == nullptr || m_pPm->ProjectDir().isEmpty()) {
+        return;
+    }
+    const QString sDir = QFileInfo(m_pPm->AssistantStateFile()).absolutePath()
+                         + QStringLiteral("/asst_snapshots");
+    QDir dDir(sDir);
+    if (!dDir.exists()) {
+        QDir().mkpath(sDir);
+    }
+    const QString sName = QStringLiteral("assistant-%1-%2.json")
+        .arg(a_sKey.isEmpty() ? QStringLiteral("global")
+                              : QStringLiteral("task-") + a_sKey.left(40),
+             QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HH")));
+    const QString sSnap = sDir + QStringLiteral("/") + sName;
+    const QFileInfo stExist(sSnap);
+    if (stExist.exists() && stExist.size() > 0) {
+        return;   // 本小时已留档
+    }
+    QFile fSnap(sSnap);
+    if (fSnap.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        fSnap.write(a_sData);
+    }
+    // 保留最近 48 份（同 key 计数；超限删最旧）
+    const QString sPrefix = QStringLiteral("assistant-%1-")
+        .arg(a_sKey.isEmpty() ? QStringLiteral("global")
+                              : QStringLiteral("task-") + a_sKey.left(40));
+    QFileInfoList aSnaps = dDir.entryInfoList(
+        QStringList() << (sPrefix + QStringLiteral("*.json")), QDir::Files,
+        QDir::Time | QDir::Reversed);
+    while (aSnaps.size() > 48) {
+        QFile::remove(aSnaps.takeFirst().absoluteFilePath());
+    }
+}
+
+void CMainWindow::WriteAsstBaseline(const QString& a_sKey, const QJsonArray& a_aFinal) const {
+    // 2026-11-26 助手基线（自检自愈的判据）：每次成功写档记录本档「应有清单」
+    //   （id→块数，几百字节小文件）。与写路径解耦——无论数据怎么丢的，基线都
+    //   记得它存在过。注意：显式删除助手的写也会更新基线（删除后清单），
+    //   不会误恢复（基线与档同步进化）。
+    if (m_pPm == nullptr || m_pPm->ProjectDir().isEmpty()) {
+        return;
+    }
+    const QString sBaseline = QFileInfo(m_pPm->AssistantStateFile()).absolutePath()
+                              + QStringLiteral("/assistant_baseline.json");
+    QJsonObject oRoot;
+    QFile fRead(sBaseline);
+    if (fRead.open(QIODevice::ReadOnly)) {
+        oRoot = QJsonDocument::fromJson(fRead.readAll()).object();
+    }
+    QJsonObject oKeys = oRoot.value(QStringLiteral("keys")).toObject();
+    QJsonObject oList;
+    for (const QJsonValue& v : a_aFinal) {
+        const QJsonObject o = v.toObject();
+        const QString sId = o.value(QStringLiteral("id")).toString();
+        if (!sId.isEmpty()) {
+            oList[sId] = o.value(QStringLiteral("blocks")).toArray().size();
+        }
+    }
+    oKeys[a_sKey.isEmpty() ? QStringLiteral("global") : a_sKey] = oList;
+    oRoot[QStringLiteral("keys")] = oKeys;
+    oRoot[QStringLiteral("updated")] =
+        QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd hh:mm:ss"));
+    QSaveFile fWrite(sBaseline);
+    if (fWrite.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        fWrite.write(QJsonDocument(oRoot).toJson(QJsonDocument::Compact));
+        fWrite.commit();
+    }
+}
+
+int CMainWindow::HealAssistantArchive(const QString& a_sKey, QByteArray& a_rData) const {
+    // 2026-11-26 基线自检自愈（终极闭环）：
+    //   · 档读不出/损坏 → 最近健康快照整体重建；
+    //   · 档有效但基线判定的带块助手缺失（未知覆盖变体）→ _removed 回收站→
+    //     小时快照逐 id 提取补回，写回盘上，弹窗告知。
+    //   写路径无论出什么 bug，丢失必被检测、必被自动恢复（块数可能略旧于丢失前，
+    //   但会话链在、pi 会话正本续跑时自然接回）。
+    if (m_pPm == nullptr || m_pPm->ProjectDir().isEmpty()) {
+        return 0;
+    }
+    const QString sArcDir = QFileInfo(m_pPm->AssistantStateFile()).absolutePath();
+    const QString sKeyTag = a_sKey.isEmpty() ? QStringLiteral("global")
+                                             : QStringLiteral("task-") + a_sKey.left(40);
+    const QJsonDocument stDoc = QJsonDocument::fromJson(a_rData);
+    if (a_rData.isEmpty() || !stDoc.isObject()) {
+        // ① 整体重建：取本档最近快照
+        QDir dSn(sArcDir + QStringLiteral("/asst_snapshots"));
+        const QFileInfoList aSnaps = dSn.entryInfoList(
+            QStringList() << (QStringLiteral("assistant-%1-*.json").arg(sKeyTag)),
+            QDir::Files, QDir::Time);
+        for (const QFileInfo& fi : aSnaps) {
+            QFile f(fi.absoluteFilePath());
+            if (!f.open(QIODevice::ReadOnly)) {
+                continue;
+            }
+            const QByteArray aSnap = f.readAll();
+            const QJsonDocument dSnap = QJsonDocument::fromJson(aSnap);
+            if (dSnap.isObject()) {
+                const int nCnt = dSnap.object()
+                    .value(QStringLiteral("assistants")).toArray().size();
+                if (nCnt > 0) {
+                    a_rData = aSnap;
+                    AssistantAuditLog(a_sKey, QStringLiteral("auto-restore"),
+                        QStringLiteral("档读不出/损坏，快照整体重建 %1 助手（%2）")
+                            .arg(nCnt).arg(fi.fileName()));
+                    return nCnt;   // 提示弹窗由调用方在载档完成后延迟弹出（模态卡在
+                                   // 载档中间态会让心跳在「ViewKey 已切/面板未重建」
+                                   // 窗口落盘，13:54 write=14 串档实鉴）
+                }
+            }
+        }
+        return 0;
+    }
+    // ② 补齐：基线缺失 → 回收站 → 快照
+    QJsonObject oShould;
+    {
+        QFile fB(sArcDir + QStringLiteral("/assistant_baseline.json"));
+        if (fB.open(QIODevice::ReadOnly)) {
+            oShould = QJsonDocument::fromJson(fB.readAll()).object()
+                .value(QStringLiteral("keys")).toObject()
+                .value(a_sKey.isEmpty() ? QStringLiteral("global") : a_sKey).toObject();
+        }
+    }
+    if (oShould.isEmpty()) {
+        return 0;
+    }
+    QSet<QString> aHave;
+    QJsonArray aAssts = stDoc.object().value(QStringLiteral("assistants")).toArray();
+    for (const QJsonValue& v : aAssts) {
+        aHave.insert(v.toObject().value(QStringLiteral("id")).toString());
+    }
+    QStringList aMissing;
+    for (auto it = oShould.begin(); it != oShould.end(); ++it) {
+        if (it.value().toInt() > 0 && !aHave.contains(it.key())) {
+            aMissing << it.key();
+        }
+    }
+    if (aMissing.isEmpty()) {
+        return 0;
+    }
+    const QDir dRemoved(m_pPm->AsstSplitDir(!a_sKey.isEmpty(), a_sKey)
+                        + QStringLiteral("/_removed"));
+    QDir dSnaps(sArcDir + QStringLiteral("/asst_snapshots"));
+    int iRestored = 0;
+    QStringList aRestoredIds;
+    for (const QString& sId : aMissing) {
+        QJsonObject oFound;
+        // ① _removed 回收站（最新一份）
+        const QFileInfoList aRm = dRemoved.entryInfoList(
+            QStringList() << (sId + QStringLiteral("-*.json"))
+                          << (QStringLiteral("prewrite-") + sId + QStringLiteral("-*.json")),
+            QDir::Files, QDir::Time);
+        for (const QFileInfo& fi : aRm) {
+            QFile f(fi.absoluteFilePath());
+            if (!f.open(QIODevice::ReadOnly)) {
+                continue;
+            }
+            const QJsonDocument d = QJsonDocument::fromJson(f.readAll());
+            if (d.isObject() && d.object().value(QStringLiteral("id")).toString() == sId) {
+                oFound = d.object();
+                break;
+            }
+        }
+        // ② 小时快照（新→旧逐个提取）
+        if (oFound.isEmpty()) {
+            const QFileInfoList aSn = dSnaps.entryInfoList(
+                QStringList() << (QStringLiteral("assistant-%1-*.json").arg(sKeyTag)),
+                QDir::Files, QDir::Time);
+            for (const QFileInfo& fi : aSn) {
+                QFile f(fi.absoluteFilePath());
+                if (!f.open(QIODevice::ReadOnly)) {
+                    continue;
+                }
+                const QJsonDocument d = QJsonDocument::fromJson(f.readAll());
+                if (!d.isObject()) {
+                    continue;
+                }
+                for (const QJsonValue& v : d.object()
+                         .value(QStringLiteral("assistants")).toArray()) {
+                    if (v.toObject().value(QStringLiteral("id")).toString() == sId) {
+                        oFound = v.toObject();
+                        break;
+                    }
+                }
+                if (!oFound.isEmpty()) {
+                    break;
+                }
+            }
+        }
+        if (!oFound.isEmpty()) {
+            aAssts.append(oFound);
+            ++iRestored;
+            aRestoredIds << sId;
+        }
+    }
+    if (iRestored > 0) {
+        QJsonObject oRoot2 = stDoc.object();
+        oRoot2[QStringLiteral("assistants")] = aAssts;
+        a_rData = QJsonDocument(oRoot2).toJson(QJsonDocument::Compact);
+        // 立即写回盘上（档修复）
+        if (a_sKey.isEmpty()) {
+            m_pPm->WriteAssistantState(a_rData);
+        } else {
+            m_pPm->WriteTaskAssistantState(a_sKey, a_rData);
+        }
+        AssistantAuditLog(a_sKey, QStringLiteral("auto-restore"),
+            QStringLiteral("基线判定缺失，自动补回 %1 助手：%2")
+                .arg(iRestored).arg(aRestoredIds.join(QLatin1Char(','))));
+        // 提示弹窗由调用方延迟弹出（同上：模态弹窗不得卡在载档中间态）
+    }
+    return iRestored;
+}
+
 void CMainWindow::SaveAssistantState(bool a_bForce) {
     if (m_bProjectSwitching && !a_bForce) {
         return;   // 2026-10-04 切工程隔离窗：m_pPm 已指向新工程而面板可能仍持旧工程
@@ -4702,6 +4967,20 @@ void CMainWindow::SaveAssistantState(bool a_bForce) {
             return;
         }
         QJsonArray aFinal = a_aGroup;
+        const QString sArcFile = a_sKey.isEmpty()
+            ? m_pPm->AssistantStateFile()
+            : m_pPm->TaskAssistantFile(a_sKey);
+        // 2026-11-26 事务化写锁（第三次丢失事故根治）：锁提前到「读盘-守卫-合并-写」
+        //   全程之前——v6.1.532 只锁写瞬间，读盘仍在锁外，双实例并发下外档读盘撞上
+        //   他实例 Truncate 写窗读到空/半截档，幽灵合并退化为幽灵覆盖（15 助手→2 个
+        //   无审计蒸发的直接通路）。锁内完成读改写，300ms 拿不到锁整轮跳过。
+        QLockFile stLock(sArcFile + QStringLiteral(".lock"));
+        stLock.setStaleLockTime(0);   // 按 PID 判活，不用时限
+        if (!stLock.tryLock(300)) {
+            AssistantAuditLog(a_sKey, QStringLiteral("skip-locked"),
+                              QStringLiteral("他实例正读改写同档，本轮落盘跳过"));
+            return;
+        }
         QString sActive;
         if (a_sKey == m_pExecPanel->ViewKey()) {
             // 2026-10-19 v4.4.390 防抹守卫（周报工程实害：面板重置态的默认空助手
@@ -4761,6 +5040,91 @@ void CMainWindow::SaveAssistantState(bool a_bForce) {
                     return;
                 }
             }
+            // 2026-11-25 覆盖守卫（AutoCodePlugin 实害：档切换读失败→ResetAssistants
+            //   →仅运行中幽灵挂回，面板集合=[1 个] 随心跳全量覆盖把盘上其余 9 个带块
+            //   助手整档蒸发；防抹守卫因幽灵带块不判「重置态」而失效——v4.4.390/393
+            //   两防线后的第三变体）。全量覆盖前核对盘上现档：存在「面板集合之外 且
+            //   非用户本会话显式删除」的带块助手 → 降级合并写（面板同名项以新块覆写，
+            //   盘上孤儿原样保留）——宁可复活已删助手，不可整档蒸发（同 v4.4.390
+            //   「重启复活最后一份档案」取舍口径）。稳态心跳（id 集与上次写一致且文件
+            //   未被他人动过）零开销跳过；现档在场读不出沿用 fail-closed 拒写。
+            const QString sIncIds = AsstIdsSig(aFinal);
+            const QFileInfo stArcInfo(sArcFile);
+            const QString sFileSig = QStringLiteral("size=%1|mtime=%2")
+                .arg(stArcInfo.size())
+                .arg(stArcInfo.exists() ? stArcInfo.lastModified().toMSecsSinceEpoch() : 0);
+            if (m_aAsstWriteSig.value(a_sKey) != sIncIds + QLatin1Char('|') + sFileSig) {
+                const QByteArray aGuardBytes = a_sKey.isEmpty()
+                    ? m_pPm->ReadAssistantState()
+                    : m_pPm->ReadTaskAssistantState(a_sKey);
+                const QJsonDocument stGuardDoc = QJsonDocument::fromJson(aGuardBytes);
+                if (stArcInfo.exists() && stArcInfo.size() > 0
+                        && (aGuardBytes.isEmpty() || !stGuardDoc.isObject())) {
+                    qWarning() << "[AssistantState] 覆盖守卫：现档在场却读不出（fail-closed），本次落盘跳过 key="
+                               << a_sKey;
+                    AssistantAuditLog(a_sKey, QStringLiteral("skip-unreadable"),
+                                      QStringLiteral("size=%1").arg(stArcInfo.size()));
+                    return;
+                }
+                QJsonArray aOrphans;
+                int iDiskCnt = -1;
+                if (stGuardDoc.isObject()) {
+                    const QJsonArray aDisk = stGuardDoc.object()
+                        .value(QStringLiteral("assistants")).toArray();
+                    iDiskCnt = aDisk.size();
+                    QSet<QString> aIncSet;
+                    for (const QJsonValue& v : aFinal) {
+                        aIncSet.insert(v.toObject().value(QStringLiteral("id")).toString());
+                    }
+                    QStringList aOrphanIds;
+                    for (const QJsonValue& v : aDisk) {
+                        const QJsonObject o = v.toObject();
+                        const QString sId = o.value(QStringLiteral("id")).toString();
+                        if (!o.value(QStringLiteral("blocks")).toArray().isEmpty()
+                                && !aIncSet.contains(sId)
+                                && !m_pExecPanel->UserDroppedAsstIds().contains(sId)) {
+                            aOrphans.append(v);
+                            aOrphanIds << sId;
+                        }
+                    }
+                    // 2026-11-26 块数回退保护（第三次事故后的双开残余风险收口）：
+                    //   同名 id 在盘上的对话块多于面板内存版（他实例推进了该助手而本
+                    //   实例内存滞后）→ 以盘上版覆写面板版，防旧内存回写退掉新对话。
+                    //   签名 miss 才进此处（含文件被他实例动过的场景），稳态命中不进、
+                    //   零开销；判据只比块数，保守取多。
+                    if (iDiskCnt > 0) {
+                        QHash<QString, QJsonObject> aDiskById;
+                        for (const QJsonValue& v : aDisk) {
+                            const QJsonObject o = v.toObject();
+                            aDiskById.insert(o.value(QStringLiteral("id")).toString(), o);
+                        }
+                        for (int i = 0; i < aFinal.size(); ++i) {
+                            const QJsonObject oP = aFinal.at(i).toObject();
+                            const QJsonObject oD = aDiskById.value(
+                                oP.value(QStringLiteral("id")).toString());
+                            if (!oD.isEmpty()
+                                    && oD.value(QStringLiteral("blocks")).toArray().size()
+                                        > oP.value(QStringLiteral("blocks")).toArray().size()) {
+                                aFinal.replace(i, oD);
+                            }
+                        }
+                    }
+                    if (!aOrphans.isEmpty()) {
+                        aFinal = aFinal + aOrphans;   // 面板在前（同名项已在面板组内覆写，孤儿仅追加）
+                        qWarning() << "[AssistantState] 覆盖守卫：盘上面板外带块助手"
+                                   << aOrphans.size() << "个（key=" << a_sKey
+                                   << "），降级合并写保留";
+                        AssistantAuditLog(a_sKey, QStringLiteral("merge-fallback"),
+                                          QStringLiteral("disk=%1 write=%2 orphans=%3")
+                                              .arg(iDiskCnt).arg(a_aGroup.size())
+                                              .arg(aOrphanIds.join(QLatin1Char(','))));
+                    } else if (iDiskCnt >= 0 && iDiskCnt != aFinal.size()) {
+                        AssistantAuditLog(a_sKey, QStringLiteral("full"),
+                                          QStringLiteral("disk=%1 write=%2")
+                                              .arg(iDiskCnt).arg(aFinal.size()));
+                    }
+                }
+            }
             sActive = m_pExecPanel->ActiveAsstId();   // 本档：当前激活助手
         } else {
             // 外档：合并盘上现档（面板幽灵覆写同名 id，其余保留）；
@@ -4768,9 +5132,22 @@ void CMainWindow::SaveAssistantState(bool a_bForce) {
             const QByteArray aOld = a_sKey.isEmpty()
                 ? m_pPm->ReadAssistantState()
                 : m_pPm->ReadTaskAssistantState(a_sKey);
+            const QJsonDocument stOld = QJsonDocument::fromJson(aOld);
+            const QFileInfo stOldInfo(sArcFile);
+            // 2026-11-26 外档 fail-closed（第三次丢失事故直接通路）：外档分支原无守卫
+            //   无审计，读盘失败（并发撞写/损坏）时 stOld 非对象 → 合并退化为「仅幽灵」
+            //   全量覆盖，盘上带块助手整档蒸发。现档在场却读不出 → 拒写，与视图分支
+            //   同一标准。
+            if (stOldInfo.exists() && stOldInfo.size() > 0
+                    && (aOld.isEmpty() || !stOld.isObject())) {
+                qWarning() << "[AssistantState] 外档覆盖守卫：现档在场却读不出（fail-closed），"
+                              "本次落盘跳过 key=" << a_sKey;
+                AssistantAuditLog(a_sKey, QStringLiteral("skip-unreadable"),
+                                  QStringLiteral("size=%1").arg(stOldInfo.size()));
+                return;
+            }
             QJsonArray aMerged;
             QJsonObject oOldRoot;
-            const QJsonDocument stOld = QJsonDocument::fromJson(aOld);
             if (stOld.isObject()) {
                 oOldRoot = stOld.object();
                 sActive = oOldRoot.value(QStringLiteral("active")).toString();
@@ -4779,16 +5156,41 @@ void CMainWindow::SaveAssistantState(bool a_bForce) {
             for (const QJsonValue& v : aFinal) {
                 aNewIds.insert(v.toObject().value(QStringLiteral("id")).toString(), true);
             }
+            int iKeptDisk = 0;
+            QHash<QString, QJsonObject> aDiskById;
             if (oOldRoot.contains(QStringLiteral("assistants"))) {
                 for (const QJsonValue& v : oOldRoot.value(QStringLiteral("assistants")).toArray()) {
-                    const QString sId = v.toObject().value(QStringLiteral("id")).toString();
+                    const QJsonObject o = v.toObject();
+                    aDiskById.insert(o.value(QStringLiteral("id")).toString(), o);
+                    const QString sId = o.value(QStringLiteral("id")).toString();
                     if (!aNewIds.contains(sId)) {
-                        aMerged.append(v);   // 盘上其余 id 保留
+                        aMerged.append(o);   // 盘上其余 id 保留
+                        ++iKeptDisk;
                     }
+                }
+            }
+            // 2026-11-26 外档同名回退保护：幽灵覆写前比块数，盘上同名块更多（他实例
+            //   推进了它）则以盘上版为准，防本实例旧内存回写退掉新对话。
+            for (int i = 0; i < aFinal.size(); ++i) {
+                const QJsonObject oP = aFinal.at(i).toObject();
+                const QJsonObject oD = aDiskById.value(
+                    oP.value(QStringLiteral("id")).toString());
+                if (!oD.isEmpty()
+                        && oD.value(QStringLiteral("blocks")).toArray().size()
+                            > oP.value(QStringLiteral("blocks")).toArray().size()) {
+                    aFinal.replace(i, oD);
                 }
             }
             aMerged = aFinal + aMerged;   // 面板幽灵在前（覆写版优先）
             aFinal = aMerged;
+            if (iKeptDisk > 0) {
+                // 2026-11-26 外档合并审计：保留盘上未载入助手意味着本次写携带盘上
+                //   独占数据，记一条供事故回溯（第三次事故 15→2 的外档覆盖此前全程
+                //   无审计，无法定位发生时刻）。
+                AssistantAuditLog(a_sKey, QStringLiteral("merge-ghost"),
+                                  QStringLiteral("ghosts=%1 kept=%2")
+                                      .arg(a_aGroup.size()).arg(iKeptDisk));
+            }
             if (sActive.isEmpty()) {
                 sActive = aFinal.at(0).toObject().value(QStringLiteral("id")).toString();
             }
@@ -4799,11 +5201,71 @@ void CMainWindow::SaveAssistantState(bool a_bForce) {
         oRoot[QStringLiteral("active")]      = sActive;
         oRoot[QStringLiteral("assistants")]  = aFinal;
         const QByteArray aData = QJsonDocument(oRoot).toJson(QJsonDocument::Compact);
+        // 2026-11-26 写前留底（第零道兑底，不可绕）：本次写会让盘上「带块」助手从本档
+        //   消失（id 收缩）→ 写盘前先把现档完整留底到 asst_snapshots/prewrite-*，
+        //   同 key 保留 20 份。判据只看结果不看通路——守卫/锁/原子写之外，任何未知的
+        //   覆盖变体只要造成蒸发就自动留下覆盖前现场。用户显式删除也会触发留底
+        //   （多留不坏事，宁可冗余）。
+        {
+            const QByteArray aPre = a_sKey.isEmpty()
+                ? m_pPm->ReadAssistantState()
+                : m_pPm->ReadTaskAssistantState(a_sKey);
+            const QJsonDocument stPreDoc = QJsonDocument::fromJson(aPre);
+            const QFileInfo stPreInfo(sArcFile);
+            if (stPreInfo.exists() && stPreInfo.size() > 0 && stPreDoc.isObject()) {
+                QSet<QString> aIncIds2;
+                for (const QJsonValue& v : aFinal) {
+                    aIncIds2.insert(v.toObject().value(QStringLiteral("id")).toString());
+                }
+                const QJsonArray aPreDisk =
+                    stPreDoc.object().value(QStringLiteral("assistants")).toArray();
+                bool bShrink = false;
+                for (const QJsonValue& v : aPreDisk) {
+                    const QJsonObject o = v.toObject();
+                    if (!o.value(QStringLiteral("blocks")).toArray().isEmpty()
+                            && !aIncIds2.contains(o.value(QStringLiteral("id")).toString())) {
+                        bShrink = true;
+                        break;
+                    }
+                }
+                if (bShrink) {
+                    const QString sKeyTag = a_sKey.isEmpty()
+                        ? QStringLiteral("global")
+                        : QStringLiteral("task-") + a_sKey.left(40);
+                    const QString sDirPre = QFileInfo(m_pPm->AssistantStateFile())
+                                                .absolutePath() + QStringLiteral("/asst_snapshots");
+                    QDir().mkpath(sDirPre);
+                    QFile::copy(sArcFile,
+                                sDirPre + QStringLiteral("/prewrite-%1-%2.json")
+                                    .arg(sKeyTag,
+                                         QDateTime::currentDateTime().toString(
+                                             QStringLiteral("yyyyMMdd-HHmmss"))));
+                    QDir dPre(sDirPre);
+                    QFileInfoList aOldPre = dPre.entryInfoList(
+                        QStringList() << (QStringLiteral("prewrite-%1-*.json").arg(sKeyTag)),
+                        QDir::Files, QDir::Time | QDir::Reversed);
+                    while (aOldPre.size() > 20) {
+                        QFile::remove(aOldPre.takeFirst().absoluteFilePath());
+                    }
+                    AssistantAuditLog(a_sKey, QStringLiteral("prewrite-backup"),
+                                      QStringLiteral("盘上带块助手将从本档消失，已留底现档"));
+                }
+            }
+        }
+        // 写互斥锁已于本函数开头前置（2026-11-26 事务化：读改写全程持锁）。
         if (a_sKey.isEmpty()) {
             m_pPm->WriteAssistantState(aData);
         } else {
             m_pPm->WriteTaskAssistantState(a_sKey, aData);
         }
+        SnapshotAssistantArchive(a_sKey, aData);   // 2026-11-25 时间快照兑底（每小时 1 份，独立于守卫）
+        WriteAsstBaseline(a_sKey, aFinal);   // 2026-11-26 基线（自检自愈判据：本档应有清单）
+        // 2026-11-25 覆盖守卫配套：记录写入后的 id 集与文件签名（下轮稳态心跳零开销跳过盘核对）
+        const QFileInfo stWrote(sArcFile);
+        m_aAsstWriteSig.insert(a_sKey, AsstIdsSig(aFinal)
+            + QLatin1Char('|') + QStringLiteral("size=%1|mtime=%2")
+                .arg(stWrote.size())
+                .arg(stWrote.exists() ? stWrote.lastModified().toMSecsSinceEpoch() : 0));
     };
 
     // 会话现值回填（全量探测：本档 + 幽灵；SyncOrchToPanel 按 id 幂等）。
@@ -4867,6 +5329,19 @@ void CMainWindow::LoadAssistantState(bool a_bProjectSwitch) {
                 qWarning() << "[AssistantState] 档案在场却读不出（他实例并发写？）：" << sStateFile;
             }
         }
+    }
+    // 2026-11-26 基线自检自愈：读不出/损坏→快照整体重建；有效但基线判定带块助手
+    //   缺失→回收站/快照补回并写回（写路径 bug 必被检测、必被自动恢复的最后一环）。
+    //   提示弹窗延迟到本轮事件循环末尾（载档完成后）——绝不在载档中间态弹模态框。
+    const int iHealed = HealAssistantArchive(bTaskKey ? m_pCur->Id() : QString(), aData);
+    if (iHealed > 0) {
+        QTimer::singleShot(0, this, [this, iHealed]() {
+            QMessageBox::information(this, QStringLiteral("助手已自动恢复"),
+                QStringLiteral("检测到 %1 个助手从档案中消失（意外覆盖/损坏？），"
+                               "已自动从回收站/快照恢复并落盘。\n"
+                               "详细清单见 assistant_audit.log 的 auto-restore 记录。")
+                    .arg(iHealed));
+        });
     }
     if (aData.isEmpty()) {
         // 无存档（该任务还没用过助手 / 工程首次打开）：显式清空当前助手态。

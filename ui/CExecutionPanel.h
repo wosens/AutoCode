@@ -588,6 +588,9 @@ public:
     void RemoveAsstPageSafe(QWidget* a_pPage);
     bool AsstIsForeign(const SAsst& a_st) const { return a_st.sOwnerKey != m_sViewKey; }
     QList<SAsst> AllAsstsSnapshot() const { return m_aAssts; }
+    // 2026-11-25 覆盖守卫配套：本会话内用户显式删除的助手 id（DeleteAsstCore 登记；
+    //   全量覆盖核对盘上孤儿时豁免，防已删助手被降级合并复活）
+    const QSet<QString>& UserDroppedAsstIds() const { return m_aAsstDroppedByUser; }
 
 private:
     SAsst* AsstById(const QString& a_sId);
@@ -658,6 +661,7 @@ private:
     QPointer<CAsstReportDialog> m_pReportDlg;   // 2026-11-04 分析报告页（非模态单实例，切助手换内容；WA_DeleteOnClose 自清）
     QTimer*                m_pFlyoutHideTimer = nullptr;   // 2026.09.13 浮层收起定时器：鼠标离开区域 500ms 后才收（位置判定，见 IsCursorInsideFlyoutRegion）
     QList<SAsst>           m_aAssts;                   // 全部助手（顺序 = Tab 顺序；已关闭的排在末尾，bClosed=true）
+    QSet<QString>          m_aAsstDroppedByUser;       // 2026-11-25 用户显式删除的助手 id（覆盖守卫豁免名单；会话级，重启随载档归零）
     // 2026-10-05 共享模型表镜像（主窗口 SetSharedModels 推送；启动/热重载/设置保存/
     //   右键切换后同步）：右键「选择模型」菜单列条目、上下文进度条模型名兜底。
     QList<SDshModelEntry>  m_aSharedModels;

@@ -3,6 +3,8 @@
 #include <QDir>
 #include <QFont>
 #include <QMessageBox>   // 2026-10-31 启动 Low 完整性自检告警（部署标签竞态）
+#include <QProcess>      // 2026-11-26 pi 会话正本每日自动备份（detached robocopy）
+#include <QDate>
 #include <vector>
 #include <QIcon>
 #include <cstring>
@@ -19,6 +21,7 @@
 #include "ui/CRecentProjectsDialog.h"   // 2026.10.09 启动界面（launcher 模式）
 #include "project/CProjectManager.h"
 #include "core/CTempPaths.h"   // 2026.10.28 临时文件统一根 exe同级~Temperary（启动清扫）
+#include "core/CShellRecent.h"   // 2026-11-27 Windows 最近文档/任务栏跳转列表集成
 #include "core/COrchConfig.h"   // 2026-10-14 任务编排配置（启动加载+动态阶段注册）
 #include <QTabWidget>
 #include <QTreeWidget>
@@ -542,6 +545,11 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("AutoCode"));
     app.setOrganizationName(QStringLiteral("AutoCode"));
 
+    // 2026-11-27 Windows 最近使用集成前置：显式 AppUserModelID（按 exe 路径哈希派生，
+    //   不同部署副本独立、同 exe 多实例同组，维持既有任务栏分组形态），供任务栏
+    //   跳转列表「最近打开的工程」（CShellRecent）挂靠。须在任何窗口创建前设置。
+    CShellRecent::SetProcessAppUserModelID();
+
     // 2026.10.28 临时文件统一根清扫：exe同级~Temperary 内超 30 天的残留文件/
     //   目录（崩溃/跳过收尾的泄漏）及系统临时目录历史遗留 autocode_* 一并
     //   清除（用户指令）；启动时一次即可，目录小扫得快不碍启动。
@@ -556,6 +564,30 @@ int main(int argc, char* argv[]) {
 
     // FR-10：应用图标（任务栏 / 标题栏 / 自绘标题栏 / exe 资源 四入口）。
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/app.ico")));
+
+    // 2026-11-26 pi 会话正本每日自动备份（助手档案的终极正本在 ~/.pi/agent/sessions，
+    //   磁盘故障/误删无任何兑底；启动时每日一次增量镜像到 exe 目录 pi_sessions_backup，
+    //   detached 不阻塞启动，双 exe 部署面天然双备份）。
+    {
+        const QString sDst = QCoreApplication::applicationDirPath()
+                             + QStringLiteral("/pi_sessions_backup");
+        const QString sStamp = sDst + QStringLiteral("/stamp-")
+            + QDate::currentDate().toString(QStringLiteral("yyyyMMdd"))
+            + QStringLiteral(".ok");
+        if (!QFile::exists(sStamp)) {
+            QDir().mkpath(sDst);
+            QFile fStamp(sStamp);
+            if (fStamp.open(QIODevice::WriteOnly)) {
+                fStamp.write("ok");
+                fStamp.close();
+            }
+            QProcess::startDetached(QStringLiteral("robocopy"),
+                {QDir::homePath() + QStringLiteral("/.pi/agent/sessions"), sDst,
+                 QStringLiteral("/E"), QStringLiteral("/XO"), QStringLiteral("/R:1"),
+                 QStringLiteral("/W:1"), QStringLiteral("/NFL"), QStringLiteral("/NDL"),
+                 QStringLiteral("/NP"), QStringLiteral("/NJH"), QStringLiteral("/NJS")});
+        }
+    }
 
     // 全局字体设为 11 号（保留系统默认字体族）
     QFont fntApp = app.font();
@@ -662,9 +694,26 @@ int main(int argc, char* argv[]) {
     // 2026.10.14 启动页「跳过」→ 打开 exe 同级 AutoCode 工作目录（不存在则创建）：
     //   免选工程即可建任务/对话助手；不算工程，主窗口侧旁路最近列表记录。
     bool bStartupWorkspace = false;
+    // 2026-11-27 任务栏跳转列表直达参数：--project <工程目录>——跳转列表条目即
+    //   <本exe> --project "<工程目录>"，点击启动新实例直达该工程，绕过启动页。
+    //   目录不存在则按无参启动处理（走启动页），残项会在下次 MRU 重建时被剔除。
+    {
+        const QStringList aArgs = app.arguments();
+        for (int i = 1; i + 1 < aArgs.size(); ++i) {
+            if (aArgs.at(i) == QStringLiteral("--project")
+                && QDir(aArgs.at(i + 1)).exists()) {
+                sStartupProject = QDir(aArgs.at(i + 1)).absolutePath();
+                bNoLauncher = true;
+                break;
+            }
+        }
+    }
     if (!bNoLauncher) {
         CProjectManager stPmLaunch;          // 轻量实例（构造为空，仅 LoadRecent 读 MRU）
         stPmLaunch.LoadRecent();
+        // 2026-11-27 启动即对账：用 MRU 重建任务栏跳转列表（剔除已删除工程的
+        //   残项）——与启动页右键删除共用同一收口。
+        CShellRecent::UpdateProjectJumpList(stPmLaunch.RecentProjects());
         CRecentProjectsDialog stLaunch(stPmLaunch.RecentProjects(),
                                        stPmLaunch.RecentOpenCounts(),
                                        stPmLaunch.ConfigFilePath(),
@@ -672,6 +721,10 @@ int main(int argc, char* argv[]) {
         const int iRc = stLaunch.exec();
         for (const QString& sPath : stLaunch.RemovedPaths()) {
             stPmLaunch.RemoveRecent(sPath);
+        }
+        // 2026-11-27 启动页删除的工程同步剔出任务栏跳转列表（MRU 已收口，重建即可）
+        if (!stLaunch.RemovedPaths().isEmpty()) {
+            CShellRecent::UpdateProjectJumpList(stPmLaunch.RecentProjects());
         }
         if (stLaunch.ExitRequested()) {
             return 0;

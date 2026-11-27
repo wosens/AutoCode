@@ -229,6 +229,16 @@ private:
     // a_bProjectSwitch=true：切工程专用——不做跨档幽灵摘挂（外工程助手绝不跟进新工程，
     //   防 ownerKey 同为空串被当作本档本地助手落盘 → 跨工程污染 assistant.json）。
     void LoadAssistantState(bool a_bProjectSwitch = false);   // 读对应档 → 恢复助手会话链与对话流；无档显式清空（#1）
+    // 2026-11-25 覆盖守卫配套：助手 id 集签名（排序拼接，作写入缓存比对键）+ 档案写入审计
+    QString AsstIdsSig(const QJsonArray& a_aAssts) const;
+    void AssistantAuditLog(const QString& a_sKey, const QString& a_sMode,
+                           const QString& a_sDetail) const;
+    void SnapshotAssistantArchive(const QString& a_sKey, const QByteArray& a_sData) const;
+    // 2026-11-26 基线自检自愈（终极闭环）：每次写档记录本档「应有清单」（id→块数）；
+    //   读档时发现带块助手消失（未知覆盖变体）→ 自动从 _removed 回收站/小时快照补回
+    //   并写回盘上+弹窗告知。写路径无论出什么 bug，丢失必被检测、必被自动恢复。
+    void WriteAsstBaseline(const QString& a_sKey, const QJsonArray& a_aFinal) const;
+    int HealAssistantArchive(const QString& a_sKey, QByteArray& a_rData) const;   // 2026-11-25 时间快照兜底（每小时 1 份，保留 48 份）
     // 2026-10-31 上次未执行完检测（用户需求：启动提示是否继续执行）：工程打开载档
     //   完成后查 PendAsstIds，非空弹框（全部继续/暂不）——继续=以续跑指令重发，
     //   拒绝=清标记落盘防每次启动都问。
@@ -389,6 +399,7 @@ private:
     QElapsedTimer      m_tReportClock;                // 本轮报告起点
     QString            m_sReportStatusName;           // 正在总结的助手名（秒表文案用）
     QHash<QString, QString> m_aReportFpPending;       // asstId → 触发时对话指纹
+    QHash<QString, QString> m_aAsstWriteSig;          // 2026-11-25 覆盖守卫：助手档 key → 上次写入的 id 集+文件 size/mtime 签名（稳态心跳零开销跳过盘核对）
     QString            AsstReportDir(const QString& a_sAsstId) const;   // <工程>/.autodev/asst-reports/<id>
     void               StartReportStatus(const QString& a_sAsstName);   // 开表 + 首帧文案
     void               StopReportStatus();            // 停表（文案由调用方随后覆写）

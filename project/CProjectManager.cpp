@@ -379,28 +379,214 @@ static void RotateStateBackup(const QString& a_sPath) {
     QFile::copy(a_sPath, sBak);
 }
 
+QString CProjectManager::AsstSplitDir(bool a_bTask, const QString& a_sTaskId) const {
+    // 分档存储目录（2026-11-26）：全局/任务同构，每助手一档。
+    return a_bTask ? TaskDir(a_sTaskId) + QStringLiteral("/assistants")
+                   : AutoDevDir() + QStringLiteral("/assistants");
+}
+
+QByteArray CProjectManager::ReadAsstStateAggregated(bool a_bTask, const QString& a_sTaskId) const {
+    // 分档聚合读：分档目录存在（已迁移）则逐助手聚合（正本）；单个文件损坏仅跳过
+    //   该助手（qWarning），不再拖累整档——这是分档存储的核心收益：单点损坏不扩散。
+    //   目录不存在（未迁移工程）回退旧聚合档并同步拆分迁移（best-effort）。
+    const QString sSplitDir = AsstSplitDir(a_bTask, a_sTaskId);
+    const QString sMetaPath = QFileInfo(sSplitDir).absolutePath()
+                              + QStringLiteral("/assistant.meta.json");
+    const QFileInfoList aFiles = QDir(sSplitDir).entryInfoList(
+        QStringList() << QStringLiteral("*.json"), QDir::Files, QDir::Name);
+    if (aFiles.isEmpty() && !QFile::exists(sMetaPath)) {
+        const QString sAgg = a_bTask ? TaskAssistantFile(a_sTaskId) : AssistantStateFile();
+        CFrwDevice stFile(sAgg);
+        if (!stFile.open(QIODevice::ReadOnly)) {
+            return QByteArray();   // 不存在/无权限：返回空，调用方判空走新建分支
+        }
+        const QByteArray aAgg = stFile.readAll();
+        if (!aAgg.isEmpty()) {
+            WriteAsstStateAggregated(a_bTask, a_sTaskId, aAgg);   // 首读同步拆分迁移
+        }
+        return aAgg;
+    }
+    // meta：active/backend 小文件（坏写影响面≈几个字节，active 丢了回退首个助手）
+    QString sActive;
+    QString sBackend;
+    {
+        QFile fMeta(QFileInfo(sSplitDir).absolutePath()
+                    + QStringLiteral("/assistant.meta.json"));
+        if (fMeta.open(QIODevice::ReadOnly)) {
+            const QJsonObject oMeta = QJsonDocument::fromJson(fMeta.readAll()).object();
+            sActive = oMeta.value(QStringLiteral("active")).toString();
+            sBackend = oMeta.value(QStringLiteral("backend")).toString();
+        }
+    }
+    QJsonArray aAssts;
+    for (const QFileInfo& fi : aFiles) {
+        QFile f(fi.absoluteFilePath());
+        if (!f.open(QIODevice::ReadOnly)) {
+            qWarning() << "[AsstSplit] 单助手档打不开，跳过：" << fi.fileName();
+            continue;
+        }
+        const QJsonDocument stDoc = QJsonDocument::fromJson(f.readAll());
+        if (!stDoc.isObject()) {
+            qWarning() << "[AsstSplit] 单助手档损坏跳过（文件仍在盘上可手动恢复）："
+                       << fi.fileName();
+            continue;
+        }
+        aAssts.append(stDoc.object());
+    }
+    QJsonObject oRoot;
+    oRoot[QStringLiteral("version")] = 2;
+    if (!sBackend.isEmpty()) {
+        oRoot[QStringLiteral("backend")] = sBackend;
+    }
+    oRoot[QStringLiteral("active")] = sActive;
+    oRoot[QStringLiteral("assistants")] = aAssts;
+    // 2026-11-26v2 聚合兑底：分档目录在场却聚合出 0 个助手（文件被意外清空/全部
+    //   损坏）而聚合镜像有助手 → 用镜像（旧但完整，远胜空档——收缩固化为 0 的
+    //   循环终点从此不存在，自愈/快照再接力补新）。
+    if (aAssts.isEmpty()) {
+        const QString sAggPath = a_bTask ? TaskAssistantFile(a_sTaskId)
+                                         : AssistantStateFile();
+        QFile fMirror(sAggPath);
+        if (fMirror.open(QIODevice::ReadOnly)) {
+            const QJsonDocument dMirror = QJsonDocument::fromJson(fMirror.readAll());
+            if (dMirror.isObject()
+                    && !dMirror.object().value(QStringLiteral("assistants")).toArray().isEmpty()) {
+                qWarning() << "[AsstSplit] 分档目录聚合为空，兑底聚合镜像：" << sAggPath;
+                return fMirror.readAll();
+            }
+        }
+    }
+    return QJsonDocument(oRoot).toJson(QJsonDocument::Compact);
+}
+
+bool CProjectManager::WriteAsstStateAggregated(bool a_bTask, const QString& a_sTaskId,
+                                               const QByteArray& a_sData) const {
+    // 分档拆分写：逐助手原子写独立文件；从本档消失的助手移入 _removed 回收站
+    //   （删除可逆，保留 50 份）；同名助手块数回退时先留底旧文件；最后刷新
+    //   meta + 聚合镜像（兼容只读）。任一助手写失败仅影响它自己，不再整档连带。
+    const QString sSplitDir = AsstSplitDir(a_bTask, a_sTaskId);
+    QDir().mkpath(sSplitDir);
+    const QJsonDocument stDoc = QJsonDocument::fromJson(a_sData);
+    if (!stDoc.isObject()) {
+        return false;   // 不认得的格式拒绝拆分（fail-closed）
+    }
+    const QJsonArray aAssts = stDoc.object().value(QStringLiteral("assistants")).toArray();
+    QSet<QString> aNewIds;
+    for (const QJsonValue& v : aAssts) {
+        aNewIds.insert(v.toObject().value(QStringLiteral("id")).toString());
+    }
+    const QString sRemovedDir = sSplitDir + QStringLiteral("/_removed");
+    const QDateTime stNow = QDateTime::currentDateTime();
+    // ① 差集入回收站：本次写集合之外的既有分档 = 被删除的助手（可逆）。
+    //   2026-11-26v2 收紧判据（收缩放大器修复）：仅当写入集合的带块助手数 ≥
+    //   盘上现有带块助手数（即本次写是可信全量）时才执行物理移除——中间态小
+    //   集合写（外档幽灵/切档未完）不再搬文件，删除能力保留（正常删除时面板
+    //   全量集合必 ≥ 盘上）。
+    int iNewWithBlocks = 0;
+    for (const QJsonValue& v : aAssts) {
+        if (!v.toObject().value(QStringLiteral("blocks")).toArray().isEmpty()) {
+            ++iNewWithBlocks;
+        }
+    }
+    int iDiskWithBlocks = 0;
+    const QFileInfoList aCur = QDir(sSplitDir).entryInfoList(
+        QStringList() << QStringLiteral("*.json"), QDir::Files, QDir::Name);
+    for (const QFileInfo& fi : aCur) {
+        QFile fChk(fi.absoluteFilePath());
+        if (fChk.open(QIODevice::ReadOnly)) {
+            if (!QJsonDocument::fromJson(fChk.readAll()).object()
+                     .value(QStringLiteral("blocks")).toArray().isEmpty()) {
+                ++iDiskWithBlocks;
+            }
+        }
+    }
+    const bool bMayRemove = (iNewWithBlocks >= iDiskWithBlocks);
+    for (const QFileInfo& fi : aCur) {
+        const QString sId = fi.completeBaseName();
+        if (bMayRemove && !aNewIds.contains(sId)) {
+            QDir().mkpath(sRemovedDir);
+            QFile::rename(fi.absoluteFilePath(),
+                          sRemovedDir + QStringLiteral("/%1-%2.json")
+                              .arg(sId, stNow.toString(QStringLiteral("yyyyMMdd-HHmmss"))));
+        }
+    }
+    // 回收站限容：保留最近 50 份
+    {
+        QFileInfoList aRb = QDir(sRemovedDir).entryInfoList(
+            QStringList() << QStringLiteral("*.json"), QDir::Files,
+            QDir::Time | QDir::Reversed);
+        while (aRb.size() > 50) {
+            QFile::remove(aRb.takeFirst().absoluteFilePath());
+        }
+    }
+    // ② 逐助手写（原子 + 回退留底）
+    for (const QJsonValue& v : aAssts) {
+        const QJsonObject o = v.toObject();
+        const QString sId = o.value(QStringLiteral("id")).toString();
+        if (sId.isEmpty()) {
+            continue;
+        }
+        const QString sPath = sSplitDir + QStringLiteral("/%1.json").arg(sId);
+        QFile fOld(sPath);
+        if (fOld.open(QIODevice::ReadOnly)) {
+            const QJsonObject oOld = QJsonDocument::fromJson(fOld.readAll()).object();
+            fOld.close();
+            if (oOld.value(QStringLiteral("blocks")).toArray().size()
+                    > o.value(QStringLiteral("blocks")).toArray().size()) {
+                // 单助手回退留底：新块数比盘上少（他实例推进过它而本实例内存滞后）
+                QDir().mkpath(sRemovedDir);
+                QFile::copy(sPath, sRemovedDir + QStringLiteral("/prewrite-%1-%2.json")
+                    .arg(sId, stNow.toString(QStringLiteral("yyyyMMdd-HHmmss"))));
+            }
+        }
+        QSaveFile f(sPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return false;
+        }
+        if (f.write(QJsonDocument(o).toJson(QJsonDocument::Compact)) < 0
+                || !f.commit()) {
+            return false;
+        }
+    }
+    // ③ meta（active/backend）
+    {
+        QSaveFile fMeta(QFileInfo(sSplitDir).absolutePath()
+                        + QStringLiteral("/assistant.meta.json"));
+        if (fMeta.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QJsonObject oMeta;
+            oMeta[QStringLiteral("version")] = 2;
+            oMeta[QStringLiteral("backend")] =
+                stDoc.object().value(QStringLiteral("backend"));
+            oMeta[QStringLiteral("active")] =
+                stDoc.object().value(QStringLiteral("active"));
+            fMeta.write(QJsonDocument(oMeta).toJson(QJsonDocument::Compact));
+            fMeta.commit();
+        }
+    }
+    // ④ 聚合镜像（兼容只读：fnWriteGroup 留底/审计挂点、恢复脚本、第三方工具引用）
+    const QString sAggPath = a_bTask ? TaskAssistantFile(a_sTaskId) : AssistantStateFile();
+    RotateStateBackup(sAggPath);
+    {
+        QSaveFile fAgg(sAggPath);
+        if (fAgg.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            fAgg.write(a_sData);
+            if (!fAgg.commit()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool CProjectManager::WriteAssistantState(const QByteArray& a_sData) const {
     if (m_sProjectDir.isEmpty()) {
         return false;
     }
-    // const 方法内不能调非 const 的 EnsureAutoDev；直接建父目录（.autodev 通常已存在）。
-    QDir().mkpath(AutoDevDir());
-    RotateStateBackup(AssistantStateFile());   // 2026-10-19 覆写前轮换 .bak/.bak2
-    QFile stFile(AssistantStateFile());
-    // WriteOnly+Truncate 全量覆盖（每次落盘都是最新完整快照）；JSON 无需 BOM。
-    if (!stFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return false;
-    }
-    stFile.write(a_sData);
-    return true;
+    return WriteAsstStateAggregated(false, QString(), a_sData);
 }
 
 QByteArray CProjectManager::ReadAssistantState() const {
-    CFrwDevice stFile(AssistantStateFile());
-    if (!stFile.open(QIODevice::ReadOnly)) {
-        return QByteArray();   // 不存在/无权限：返回空，调用方判空跳过恢复
-    }
-    return stFile.readAll();
+    return ReadAsstStateAggregated(false, QString());
 }
 
 QString CProjectManager::TaskChatFile(const QString& a_sTaskId) const {
@@ -436,22 +622,11 @@ bool CProjectManager::WriteTaskAssistantState(const QString& a_sTaskId, const QB
     if (m_sProjectDir.isEmpty() || a_sTaskId.isEmpty()) {
         return false;
     }
-    QDir().mkpath(TaskDir(a_sTaskId));   // 确保任务私有目录存在（const 内直接建）
-    RotateStateBackup(TaskAssistantFile(a_sTaskId));   // 2026-10-19 覆写前轮换 .bak/.bak2
-    QFile stFile(TaskAssistantFile(a_sTaskId));
-    if (!stFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return false;
-    }
-    stFile.write(a_sData);
-    return true;
+    return WriteAsstStateAggregated(true, a_sTaskId, a_sData);
 }
 
 QByteArray CProjectManager::ReadTaskAssistantState(const QString& a_sTaskId) const {
-    CFrwDevice stFile(TaskAssistantFile(a_sTaskId));
-    if (!stFile.open(QIODevice::ReadOnly)) {
-        return QByteArray();   // 该任务还没用过助手：返回空，调用方判空走清空分支
-    }
-    return stFile.readAll();
+    return ReadAsstStateAggregated(true, a_sTaskId);
 }
 
 QString CProjectManager::TaskMemoryFile(const QString& a_sTaskId) const {
@@ -1565,10 +1740,17 @@ void CProjectManager::SyncModelTableToGlobal(const wchar_t* a_pSect,
                                              const QList<SDshModelEntry>& a_aModels,
                                              int a_iActive) {
     // 2026.09.09 v2.1.144 全局超集同步（用户需求：缺省配置始终保有最多的模型配置）：
-    //   任务态保存的模型表同时并入全局——同身份（URL+Api+ModelId 忽略大小写）以任务
-    //   表内容更新、新身份追加、从不删除全局条目；全局 Active 保持原值（仅全局表
-    //   原本为空时采用任务表 Active，确保缺省配置自身可用）。未激活覆盖=本来就写
-    //   全局，直接返回；空表不反向写（防任务清表误清空全局）。
+    //   任务态保存的模型表同时并入全局——同身份以任务表内容更新、新身份追加、从不
+    //   删除全局条目；全局 Active 保持原值（仅全局表原本为空时采用任务表 Active，
+    //   确保缺省配置自身可用）。未激活覆盖=本来就写全局，直接返回；空表不反向写
+    //   （防任务清表误清空全局）。
+    // 2026-11-14 身份扩容（用户需求：接入点相同但 Key/名称不同的条目各自独立）：
+    //   匹配分级——①严格身份（URL+Api+ModelId+Key+名称）命中 → 原地更新；
+    //   ②同步身份（ModelEntrySyncIdentity，少名称）命中且未被①占用 → 纯改名/改名
+    //   后的旧条目 → 原地更新（不产生旧名幽灵）；③同步身份命中但已被①占用 → 同连
+    //   接多名目并存 → 追加；④无命中 → 新条目追加。效果：同网关多 Key、同连接多名
+    //   目全部保留；纯改名同步更新不重复；真正修改 Key = 新条目（旧 Key 条目按超集
+    //   语义保留，与改 URL/模型的行为一致）。
     if (m_sTaskCfgFile.isEmpty() || a_aModels.isEmpty()) {
         return;
     }
@@ -1576,22 +1758,33 @@ void CProjectManager::SyncModelTableToGlobal(const wchar_t* a_pSect,
     if (sGlobal.isEmpty()) {
         return;
     }
-    auto fnIdent = [](const SDshModelEntry& a_stE) -> QString {
-        return a_stE.sBaseURL.trimmed().toLower() + QLatin1Char('|')
-             + a_stE.sApi.trimmed().toLower() + QLatin1Char('|')
-             + a_stE.sModelId.trimmed().toLower();
-    };
     int iGlobalActive = -1;
     const QList<SDshModelEntry> aGlobal = LoadModelsFrom(sGlobal, a_pSect, &iGlobalActive);
     QList<SDshModelEntry> aMerged = aGlobal;
+    QSet<int> setClaimed;   // 已被严格身份命中的全局下标（区分「改名」与「多名目并存」）
     for (const SDshModelEntry& stE : a_aModels) {
-        const QString sId = fnIdent(stE);
+        const QString sStrict = ModelEntryIdentity(stE);
         bool bReplaced = false;
         for (int j = 0; j < aMerged.size(); ++j) {
-            if (fnIdent(aMerged.at(j)) == sId) {
-                aMerged[j] = stE;   // 同身份 → 以任务表内容更新
+            if (ModelEntryIdentity(aMerged.at(j)) == sStrict) {
+                aMerged[j] = stE;   // 严格同身份 → 以任务表内容更新
+                setClaimed.insert(j);
                 bReplaced = true;
                 break;
+            }
+        }
+        if (!bReplaced) {
+            const QString sSync = ModelEntrySyncIdentity(stE);
+            for (int j = 0; j < aMerged.size(); ++j) {
+                if (ModelEntrySyncIdentity(aMerged.at(j)) == sSync) {
+                    if (setClaimed.contains(j)) {
+                        break;   // 该全局条目已被同名目严格占用 → 本条为并存名目，走追加
+                    }
+                    aMerged[j] = stE;   // 同连接同 Key 异名 → 改名，原地更新
+                    setClaimed.insert(j);
+                    bReplaced = true;
+                    break;
+                }
             }
         }
         if (!bReplaced) {

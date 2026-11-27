@@ -1880,6 +1880,10 @@ bool CDeepSeekRunner::EnsureProcess(const QString& a_sWorkDir) {
         stId.sBaseURL = stW.sBaseURL;
         stId.sApi     = stW.sApi;
         stId.sModelId = stW.sModelId;
+        // 2026-11-14 Key/名称入身份：同 URL/模型仅换 Key（同网关多账号）时旧进程 env
+        //   烘焙的还是旧 Key，必须杀旧冷启；名称进 DSH_LLM_NAME 同理。
+        stId.sApiKey  = stW.sApiKey;
+        stId.sDisp    = stW.sDisp;
         sWantModelKey = ModelEntryIdentity(stId);
     }
     if (m_eProcState == ProcBooting || m_eProcState == ProcReady) {

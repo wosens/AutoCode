@@ -522,6 +522,16 @@ private slots:
             stE.iCtx = iCtx; stE.iMaxTok = 4096;
             return stE;
         };
+        // 2026-11-14 身份扩容用例：显示名与模型 ID 分离（fnEntry 二者同串，造不出
+        //   「同连接异名」场景）；Key 可选。④⑤⑥共用。
+        auto fnNamed = [&fnEntry](const QString& sDisp, const QString& sModel,
+                                  const QString& sUrl, qint64 iCtx,
+                                  const QString& sKey = QString()) {
+            SDshModelEntry stE = fnEntry(sModel, sUrl, iCtx);
+            stE.sDisp = sDisp;
+            if (!sKey.isEmpty()) { stE.sApiKey = sKey; }
+            return stE;
+        };
 
         // ①全局 2 条；任务档无表 → 活回退读到全局 2 条
         QList<SDshModelEntry> aG;
@@ -557,6 +567,66 @@ private slots:
         int iGA = -1;
         QCOMPARE(stPm.LoadPiModels(&iGA).size(), 1);
         QCOMPARE(iGA, 0);   // 空表首配 → 全局 Active 采用任务值（缺省可用）
+
+        // ④ 2026-11-14 同接入点多 Key 并存：任务表加一条同 URL/同模型、不同 Key 的
+        //   条目 → 超集同步后全局两条都在（旧身份仅看 URL/Api/ModelId 时会互相吞并）。
+        stPm.SetTaskConfigOverlay(QStringLiteral("sup-task"));
+        QList<SDshModelEntry> aT3;
+        SDshModelEntry stOnly2 = fnNamed(QStringLiteral("only2"),
+                                               QStringLiteral("only"),
+                                               QStringLiteral("http://o/1"), 555,
+                                               QStringLiteral("k2"));
+        aT3.append(fnEntry(QStringLiteral("only"), QStringLiteral("http://o/1"), 555));
+        aT3.append(stOnly2);
+        stPm.SavePiModels(aT3, 0);
+        QCOMPARE(stPm.LoadPiModels().size(), 2);   // 任务档=自己的表
+        stPm.SetTaskConfigOverlay(QString());
+        {
+            const QList<SDshModelEntry> aG2 = stPm.LoadPiModels();
+            QCOMPARE(aG2.size(), 2);               // only + only2（不同 Key 并存）
+            QCOMPARE(aG2.at(1).sDisp, QStringLiteral("only2"));
+            QCOMPARE(aG2.at(1).sModelId, QStringLiteral("only"));
+            QCOMPARE(aG2.at(1).sApiKey, QStringLiteral("k2"));
+        }
+
+        // ⑤ 纯改名不产幽灵：任务表把首条改名（同连接同 Key 异名）→ 全局原地更新，
+        //   旧名不残留（同步身份匹配 + 未被严格占用 → 改名分支）。
+        stPm.SetTaskConfigOverlay(QStringLiteral("sup-task"));
+        QList<SDshModelEntry> aT4;
+        aT4.append(fnNamed(QStringLiteral("only-改名"), QStringLiteral("only"),
+                           QStringLiteral("http://o/1"), 555));
+        aT4.append(stOnly2);
+        stPm.SavePiModels(aT4, 0);
+        stPm.SetTaskConfigOverlay(QString());
+        {
+            const QList<SDshModelEntry> aG3 = stPm.LoadPiModels();
+            QCOMPARE(aG3.size(), 2);               // 仍两条：改名原地更新，无旧名幽灵
+            QCOMPARE(aG3.at(0).sDisp, QStringLiteral("only-改名"));
+            QCOMPARE(aG3.at(0).sModelId, QStringLiteral("only"));
+            QCOMPARE(aG3.at(1).sDisp, QStringLiteral("only2"));
+        }
+
+        // ⑥ 同连接多名目并存：任务表同时保有某连接的两份不同名称（同 Key）→ 超集
+        //   同步识别为并存名目而非改名（严格命中占位规则）→ 全局两条都在。
+        stPm.SetTaskConfigOverlay(QStringLiteral("sup-task"));
+        QList<SDshModelEntry> aT5;
+        aT5.append(fnNamed(QStringLiteral("only-改名"), QStringLiteral("only"),
+                           QStringLiteral("http://o/1"), 555));
+        aT5.append(fnNamed(QStringLiteral("别名"), QStringLiteral("only"),
+                           QStringLiteral("http://o/1"), 555));
+        aT5.append(stOnly2);
+        stPm.SavePiModels(aT5, 0);
+        stPm.SetTaskConfigOverlay(QString());
+        {
+            const QList<SDshModelEntry> aG4 = stPm.LoadPiModels();
+            QCOMPARE(aG4.size(), 3);               // only-改名 + 别名（并存）+ only2
+            QStringList aDisps;
+            for (const SDshModelEntry& stOne : aG4) { aDisps << stOne.sDisp; }
+            QVERIFY(aDisps.contains(QStringLiteral("别名")));
+            QVERIFY(aDisps.contains(QStringLiteral("only-改名")));
+            QVERIFY(aDisps.contains(QStringLiteral("only2")));
+            QVERIFY(!aDisps.contains(QStringLiteral("only")));   // 旧名已改，无幽灵
+        }
     }
 
     // 2026.09.09 v2.1.142 回归：Count 键丢失/被粘连（「[Recent]Count=52」整行被解析器
@@ -964,19 +1034,21 @@ private slots:
             QCOMPARE(stM.iActive, -1);
         }
         // ② 基底 = 最多条目的表（Pi 3 条 vs DSH 2 条），其余表新身份追加；同身份
-        //   （URL+归一 Api+ModelId，忽略大小写）去重——DSH 的 glm 与 Pi 的 glm 同身份
-        //   只留基底份；codex 的 chat 归一为 openai-completions 后与 Pi 的同名条目
-        //   同身份去重；共享当前项 = 基底表 Active（按身份映射到合并后下标）。
+        //   （URL+归一 Api+ModelId+Key+名称，2026-11-14 扩容；URL/Api/ModelId 忽略
+        //   大小写）去重——DSH 的 glm（同名称同 Key，仅 URL/模型大小写不同）与 Pi 的
+        //   glm 同身份只留基底份；codex 的 chat 归一为 openai-completions 后与 Pi 的
+        //   同名同 Key 条目同身份去重；共享当前项 = 基底表 Active（按身份映射到合并
+        //   后下标）。
         {
             QList<SDshModelEntry> aPi;
             aPi << fnE("glm", "http://gw/claude", "anthropic-messages", "glm-5.3")
                 << fnE("spark", "http://127.0.0.1:8080/v1", "openai-completions", "spark")
                 << fnE("kimi", "http://gw2/v1", "openai-completions", "kimi-k3");
             QList<SDshModelEntry> aDsh;
-            aDsh << fnE("glm-dup", "http://GW/CLAUDE", "anthropic-messages", "GLM-5.3")
+            aDsh << fnE("glm", "http://GW/CLAUDE", "anthropic-messages", "GLM-5.3")
                 << fnE("deepseek", "http://127.0.0.1:11434/v1", "openai-completions", "ds");
             QList<SDshModelEntry> aCodex;
-            aCodex << fnE("spark-codex", "http://127.0.0.1:8080/v1", "chat", "spark");
+            aCodex << fnE("spark", "http://127.0.0.1:8080/v1", "chat", "spark");
             const SSharedModels stM = MergeSharedModelTables(
                 { aPi, aDsh, QList<SDshModelEntry>(), aCodex }, { 1, 0, -1, 0 });
             QCOMPARE(stM.aModels.size(), 4);   // glm + spark + kimi（Pi 基底）+ deepseek（DSH 新身份）
@@ -985,6 +1057,29 @@ private slots:
             QCOMPARE(stM.aModels.at(2).sDisp, QStringLiteral("kimi"));
             QCOMPARE(stM.aModels.at(3).sDisp, QStringLiteral("deepseek"));
             QCOMPARE(stM.iActive, 1);          // Pi Active=1（spark）按身份映射仍为 1
+        }
+        // ②b 2026-11-14 身份扩容回归（用户需求：接入点相同但 Key/名称不同的条目各自
+        //   独立）：同接入点同模型不同 Key 并存；同接入点同模型同 Key 不同名称并存；
+        //   覆盖快照按含 Key 身份解析到各自条目（不再互相串台）。
+        {
+            QList<SDshModelEntry> aPi;
+            aPi << fnE("acct-a", "http://gw/v1", "openai-completions", "m1");
+            SDshModelEntry stB = fnE("acct-b", "http://gw/v1", "openai-completions", "m1");
+            stB.sApiKey = QStringLiteral("key-b");
+            aPi << stB;
+            QList<SDshModelEntry> aDsh;
+            aDsh << fnE("acct-a-副本", "http://gw/v1", "openai-completions", "m1");
+            const SSharedModels stM = MergeSharedModelTables(
+                { aPi, aDsh, QList<SDshModelEntry>(), QList<SDshModelEntry>() },
+                { 0, -1, -1, -1 });
+            QCOMPARE(stM.aModels.size(), 3);   // 同 URL/模型：不同 Key 并存 + 同 Key 不同名并存
+            QCOMPARE(stM.aModels.at(0).sDisp, QStringLiteral("acct-a"));
+            QCOMPARE(stM.aModels.at(1).sDisp, QStringLiteral("acct-b"));
+            QCOMPARE(stM.aModels.at(1).sApiKey, QStringLiteral("key-b"));
+            QCOMPARE(stM.aModels.at(2).sDisp, QStringLiteral("acct-a-副本"));
+            QCOMPARE(SharedModelIndexByIdentity(stM.aModels, stB), 1);
+            QCOMPARE(SharedModelIndexByIdentity(stM.aModels,
+                                                stM.aModels.at(2)), 2);
         }
         // ③ 基底 Active 无效时按同序取首个有效（Pi -1 → DSH 的当前条目）；chat 归一
         //   写入合并表（codex 词汇不泄漏到 pi/dsh/hermes 侧）。

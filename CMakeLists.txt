@@ -56,6 +56,9 @@ qt_add_executable(AutoCode WIN32
     # 2026-11-07 编辑→查找/替换：纯搜索/替换引擎 + 共用对话框 + 结果 Tab 页
     core/CFileSearcher.h
     core/CFileSearcher.cpp
+    # 2026-11-27 Windows 最近使用集成：SHAddToRecentDocs + 任务栏跳转列表（core/CShellRecent.h）
+    core/CShellRecent.h
+    core/CShellRecent.cpp
     ui/CFindReplaceDialog.h
     ui/CFindReplaceDialog.cpp
     ui/CFindResultsPage.h
@@ -208,7 +211,7 @@ target_include_directories(AutoCode PRIVATE
     ${CMAKE_BINARY_DIR}/gen   # AutoCodeVersion.h（PRE_BUILD 生成，见下方版本号段）
 )
 
-target_link_libraries(AutoCode PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network dwmapi Shell32 mfplat mfreadwrite mfuuid ole32 ${ZSTD_LIB} frwdevice)
+target_link_libraries(AutoCode PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network dwmapi Shell32 mfplat mfreadwrite mfuuid ole32 propsys ${ZSTD_LIB} frwdevice)
 
 # ---- fileread.dll 适配层（2026.09.13 文件读取统一走 fileread.dll，用户指令）----
 # CFrwDevice（QIODevice 适配器）：open→FRW_OpenW / readData→FRW_Read / close→FRW_Close，
@@ -1750,3 +1753,4 @@ qt_add_executable(test_orchconfig
 target_include_directories(test_orchconfig PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_orchconfig PRIVATE Qt6::Core)
 add_test(NAME test_orchconfig COMMAND test_orchconfig)
+
